@@ -22,7 +22,7 @@ settings.
 
 > [!WARNING]
 > stent is a first version and Blood itself is pre-alpha. Use it for local development, or behind something that handles
-> HTTPS. It has only been run on macOS so far.
+> HTTPS. Its tests pass on macOS (arm64) and Linux (arm64 and x86-64).
 
 ## Config
 
