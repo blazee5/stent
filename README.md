@@ -40,6 +40,7 @@ shop.localhost   -> ./dist spa      # a folder, unknown pages get index.html
 
 threads 4                           # optional
 log                                 # optional
+trust 10.0.0.5 172.17.0.0/16        # optional, proxies on other computers
 ```
 
 - **The most exact route wins**: first by host, then by the longest path. `/api` does not match `/apis`. Order does not
@@ -52,6 +53,9 @@ log                                 # optional
 - **`spa`** answers unknown pages with `index.html`. A missing `/app.js` is still 404.
 - **`log`** prints a line per request:
   `2026-12-30 22:13:05 127.0.0.1 GET app.localhost/x?y=1 200 1234B 12ms localhost:3000`
+- **`trust`** lists the addresses of proxies in front of stent. `X-Forwarded-For`, `X-Forwarded-Proto` and
+  `X-Forwarded-Host` are believed only when they come from those addresses or from this computer. Do not list addresses
+  your visitors can have.
 - **`threads`** is 1 by default, which is enough for about 70,000 small requests per second. Raise it if stent fills a
   whole core or serves files from a slow disk. It changes after a restart.
 
@@ -63,8 +67,8 @@ log                                 # optional
 - The least busy copy gets the request. A copy that fails rests for 5 seconds and the request goes to the next one. A
   `POST` or `PATCH` that was already partly sent is never sent twice.
 - A port is tried on both `127.0.0.1` and `::1`, so it does not matter which one your dev server chose.
-- Apps get `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. Values sent by a client are trusted only when
-  it runs on the same computer, such as Caddy or cloudflared. Anyone else's are replaced.
+- Apps get `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. Values from a proxy on the same computer, such
+  as Caddy or cloudflared, are kept. Anyone else's are replaced, see `trust`.
 - Hidden files such as `.env` and `.git` are never served, except `.well-known`. Symbolic links inside a folder are
   followed.
 - `Ctrl+C` stops at once. `kill -QUIT` finishes the requests in progress first.
@@ -97,8 +101,7 @@ settings, and finds dev servers on `::1` by itself.
 - All four handle HTTPS and HTTP/2. stent does neither, so it cannot face the internet alone.
 - All four can compress replies. nginx and HAProxy can also cache them.
 - Caddy gets and renews certificates by itself. Traefik finds containers by itself.
-- All four can trust `X-Forwarded-*` from another computer and look up host names again. HAProxy, Caddy and Traefik can
-  check the health of apps in advance.
+- All four can look up host names again. HAProxy, Caddy and Traefik can check the health of apps in advance.
 - They have years of production use. stent has none.
 
 HTTPS is missing on purpose for now: Blood's own TLS is marked as early pre-alpha and unaudited.
