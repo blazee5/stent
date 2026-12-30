@@ -49,6 +49,23 @@ test "the number of threads is optional" {
     }
 }
 
+test "only this computer and the listed networks are trusted" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        let conf = read(":80\n* -> 1\ntrust 10.0.0.5 172.17.0.0/12\ntrust fd00::/9")?
+        for (ip, want) in [
+            ("127.0.0.1", true), ("127.9.9.9", true), ("::1", true),
+            ("10.0.0.5", true), ("10.0.0.4", false), ("110.0.0.5", false),
+            ("172.16.0.1", true), ("172.31.255.255", true), ("172.32.0.0", false), ("172.15.255.255", false),
+            ("fd00::1", true), ("fd7f:ffff::", true), ("fd80::", false), ("a00:5::", false),
+        ] {
+            std.test.assert_eq(ip, is_trusted(conf, std.sys.SocketAddr.parse_ip(ip, 5000)?), want)
+        }
+        assert is_trusted(read(":80\n* -> 1\ntrust 0.0.0.0/0")?, std.sys.SocketAddr.parse_ip("8.8.8.8", 1)?)
+        assert !is_trusted(read(":80\n* -> 1")?, std.sys.SocketAddr.parse_ip("10.0.0.5", 1)?)
+        assert read(":80\ntrust -> 3000")?.routes[0].host == "trust"
+    }
+}
+
 test "targets by name are looked up" {
     provide { std.sys.MemFs, std.sys.Dns.Memory } {
         std.sys.DnsTable.set("app.lan", ["fd00::5", "10.0.0.5"])
@@ -91,6 +108,10 @@ test "mistakes are refused with the line and a way out" {
             ("10.0.0.5:3000\n* -> 3000", "accepted 1"),
             (":80\n* -> 1\nthreads", "stent.conf:3: threads needs a number from 1 to 64"),
             (":80\n* -> 1\nthreads 4 8", "stent.conf:3: threads needs a number from 1 to 64"),
+            (":80\n* -> 1\ntrust", "stent.conf:3: trust needs an address"),
+            (":80\n* -> 1\ntrust 10.0.0.5 caddy", "stent.conf:3: \"caddy\" is not an address like"),
+            (":80\n* -> 1\ntrust 10.0.0.0/33", "stent.conf:3: \"10.0.0.0/33\" is not an address like"),
+            (":80\n* -> 1\ntrust 10.0.0.0/", "stent.conf:3: \"10.0.0.0/\" is not an address like"),
             (":80\n* -> 1\nthreads 0", "stent.conf:3: threads needs a number from 1 to 64"),
             (":80\n* -> 1\nthreads 65", "stent.conf:3: threads needs a number from 1 to 64"),
             (":80\n* -> 1\nthreads many", "stent.conf:3: threads needs a number from 1 to 64"),

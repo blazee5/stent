@@ -26,11 +26,18 @@ pub struct Route {
     pub spa: bool = false
 }
 
+@derive(Copy)
+pub struct Network {
+    pub ip: std.sys.IpAddr
+    pub size: u64
+}
+
 pub struct Config {
     pub listens: Vec<Listen> = []
     pub routes: Vec<Route> = []
     pub threads: Option<u64> = .None
     pub log: bool = false
+    pub trusted: Vec<Network> = []
 }
 
 pub const MAX_PEERS: u64 = 64
@@ -103,6 +110,16 @@ priv fn parse_place(word: str, line: u64) -> Route fails { Refused } {
     Route { line, host, path }
 }
 
+priv fn parse_network(word: str) -> Option<Network> {
+    let pair = word.split_once("/") ?? std.text.Pair { before: word.clone(), after: "" }
+    let given: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(pair.before, 1)
+    let .Some(addr) = given else { return .None }
+    let most: u64 = if addr.is_v4() { 32 } else { 128 }
+    if !word.contains("/") { return .Some(Network { ip: addr.ip(), size: most }) }
+    let size: Option<u64> = try std.num.parse_u64(pair.after)
+    if size is .Some(n) && n <= most { .Some(Network { ip: addr.ip(), size: n }) } else { .None }
+}
+
 priv fn is_folder(word: str) -> bool {
     word == "." || word == ".." || word.starts_with("/") || word.starts_with("./") || word.starts_with("../")
 }
@@ -152,6 +169,14 @@ priv fn parse_line(mut conf: Config, words: Vec<str>, line: u64, base: str) need
         conf.threads = .Some(count)
         return
     }
+    if words[0] == "trust" && (words.len() < 2 || words[1] != "->") {
+        if words.len() < 2 { fail Refused { text: "trust needs an address like 10.0.0.5 or 10.0.0.0/8" } }
+        for i in 1..words.len() {
+            let .Some(network) = parse_network(words[i]) else { fail Refused { text: "\"${words[i]}\" is not an address like 10.0.0.5 or 10.0.0.0/8" } }
+            conf.trusted.push(network)
+        }
+        return
+    }
     if words.len() < 3 || words[1] != "->" { fail Refused { text: "expected a port like :8080 or a route like app.localhost -> 3000" } }
     let route = parse_place(words[0], line)?
     for old in conf.routes {
@@ -181,6 +206,27 @@ priv fn parse_line(mut conf: Config, words: Vec<str>, line: u64, base: str) need
 pub fn is_loopback(addr: std.sys.SocketAddr) -> bool {
     let text = addr.text()
     text.starts_with("127.") || text.starts_with("[::1]:")
+}
+
+priv fn same_start(a: [u8], b: [u8], size: u64) -> bool {
+    let whole = size / 8
+    for i in 0..whole { if a[i] != b[i] { return false } }
+    let rest = size % 8
+    rest == 0 || (a[whole] ^ b[whole]) >> (8 - rest).to_u8() == 0
+}
+
+priv fn Network.holds(n: Network, ip: std.sys.IpAddr) -> bool {
+    match (n.ip, ip) {
+        (.V4(a), .V4(b)) => same_start(a.octets(), b.octets(), n.size),
+        (.V6(a), .V6(b)) => same_start(a.octets(), b.octets(), n.size),
+        _ => false,
+    }
+}
+
+pub fn is_trusted(conf: Config, addr: std.sys.SocketAddr) -> bool {
+    if is_loopback(addr) { return true }
+    for network in conf.trusted { if network.holds(addr.ip()) { return true } }
+    false
 }
 
 priv fn reaches(listen: std.sys.SocketAddr, target: std.sys.SocketAddr) -> bool {

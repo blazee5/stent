@@ -46,6 +46,7 @@ priv struct Client {
     gen: u64
     stage: Stage = .Head
     name: str
+    peer: std.sys.SocketAddr
     trusted: bool
     conf: Option<u64> = .None
     rx: std.bytes.Bytes
@@ -309,6 +310,7 @@ pub fn Worker.install(mut w: Worker, config: Config) needs { std.sys.Net, std.sy
     }
     if at < w.confs.len() { w.confs[at] = fresh } else { w.confs.push(fresh) }
     w.current = at
+    for slot in 0..w.clients.len() { w.clients[slot].trusted = is_trusted(config, w.clients[slot].peer) }
     if had { w.retire(old) }
 }
 
@@ -417,13 +419,14 @@ priv fn Worker.accept_from(mut w: Worker, index: u64) needs { std.sys.Net, std.s
 
 priv fn Worker.admit(mut w: Worker, fd: i32, peer: std.sys.SocketAddr, from: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
     let name = address_text(peer)
-    let trusted = is_loopback(peer)
+    let trusted = is_trusted(w.confs[w.current].config, peer)
     let slot = w.free_clients.pop() catch { std.NotFound {} => w.clients.len() }
     let client = Client {
         fd,
         gen: if slot < w.clients.len() { w.clients[slot].gen + 1 } else { 1 },
         request: blank_request(name, trusted),
         name,
+        peer,
         trusted,
         from,
         rx: std.bytes.Bytes.new(),

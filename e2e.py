@@ -366,19 +366,44 @@ def an_app_on_ipv6_only_is_found():
         four.stop()
 
 
+def own_address():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+            own = probe.getsockname()[0]
+        except OSError:
+            return None
+    return None if own.startswith("127.") else own
+
+
+def only_listed_neighbours_are_believed():
+    app, own = App("app"), own_address()
+    if not own:
+        print("     (skipped, there is no network)")
+        return
+    with Stent(f"* -> {app.port}", listen=f"{own}:{{port}}") as s:
+        with socket.create_connection((own, s.port), 5) as c:
+            c.settimeout(5)
+
+            def visitor():
+                body = s.ask("/echo", sock=c, headers="X-Forwarded-For: 5.5.5.5\r\n")[2]
+                return dict(json.loads(body)["headers"])["X-Forwarded-For"]
+
+            equal(visitor(), own)
+            s.write(f"* -> {app.port}\ntrust {own}")
+            wait_for(lambda: visitor() == f"5.5.5.5, {own}", "the trust", 2)
+            s.write(f"* -> {app.port}")
+            wait_for(lambda: visitor() == own, "the end of the trust", 2)
+
+
 def the_port_is_open_on_both_loopbacks_only():
     app = App("app")
     with Stent(f"* -> {app.port}") as s:
         with socket.create_connection(("::1", s.port), 5) as six:
             six.sendall(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
             equal(read_reply(Reader(six))[2], b"app")
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            try:
-                probe.connect(("192.0.2.1", 9))
-                own = probe.getsockname()[0]
-            except OSError:
-                return
-        if own.startswith("127."):
+        own = own_address()
+        if not own:
             return
         try:
             socket.create_connection((own, s.port), 2).close()
@@ -859,6 +884,7 @@ CASES = [
     load_is_shared_and_failures_are_hidden,
     a_stopped_app_is_named_and_comes_back_at_once,
     an_app_on_ipv6_only_is_found,
+    only_listed_neighbours_are_believed,
     the_port_is_open_on_both_loopbacks_only,
     websockets_pass_both_ways,
     events_arrive_as_they_happen,
