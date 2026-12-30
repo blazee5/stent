@@ -1,0 +1,38 @@
+namespace stent
+
+priv fn picks(mut states: Vec<PeerState>, times: u64, now_ms: u64) -> str {
+    let out = ""
+    for _ in 0..times { if choose_peer(mut states, 0, now_ms) is .Some(at) { out.push("$at") } }
+    out
+}
+
+test "free targets take turns" {
+    let states = Vec.filled(3, PeerState {})
+    assert picks(mut states, 7, 1) == "0120120"
+}
+
+test "a busy target gets less" {
+    let states = Vec.filled(2, PeerState {})
+    states[0].active = 2
+    assert picks(mut states, 3, 1) == "111"
+}
+
+test "a failed target rests, then gets one trial request" {
+    let states = Vec.filled(2, PeerState {})
+    assert states[0].failed(1_000)
+    assert !states[0].failed(1_000)
+    assert picks(mut states, 3, 1_001) == "111"
+    let later = picks(mut states, 4, 7_000)
+    std.test.assert_eq("one trial", later, "0111")
+    assert states[0].answered()
+    assert picks(mut states, 2, 7_001) == "01"
+}
+
+test "when everything has failed the targets are still tried once each" {
+    let states = Vec.filled(2, PeerState {})
+    let _ = states[0].failed(1_000)
+    let _ = states[1].failed(1_000)
+    assert choose_peer(mut states, 0, 1_001) == .Some(0)
+    assert choose_peer(mut states, 1, 1_001) == .Some(1)
+    assert choose_peer(mut states, 3, 1_001) is .None
+}

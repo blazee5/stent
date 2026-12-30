@@ -1,0 +1,155 @@
+namespace stent
+
+priv fn received(text: str, client: str, trusted: bool) -> Request fails { http.Rejected, std.NotFound } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text.replace("|", "\r\n"))
+    let head = http.parse_head(raw, raw.len())?
+    let .Some(r) = read_request(raw, head, client, trusted) else { fail std.NotFound {} }
+    r
+}
+
+priv fn target_route() -> Route {
+    Route { line: 1, host: "", path: "", peers: [Peer { name: "localhost:3000", addr: std.sys.SocketAddr.localhost(3000) }] }
+}
+
+priv fn passed_on(text: str, client: str, trusted: bool) -> str fails { http.Rejected, std.NotFound } {
+    passed_by(target_route(), text, client, trusted)?
+}
+
+priv fn passed_by(route: Route, text: str, client: str, trusted: bool) -> str fails { http.Rejected, std.NotFound } {
+    let r = received(text, client, trusted)?
+    let kind: BodyKind = if r.head.chunked { .Chunked } else if r.head.content_length > 0 { .Sized } else { .None }
+    let out = std.bytes.Bytes.new()
+    write_upstream_head(r, route, kind, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn relayed(request: str, reply: str) -> str fails { http.Rejected, http.BadReply, std.NotFound } {
+    let r = received(request, "10.0.0.1", false)?
+    let raw = std.bytes.of_str(reply.replace("|", "\r\n"))
+    let head = http.parse_reply_head_span(raw, r.head.method is .Head)?
+    let keep = true
+    let tx = std.bytes.Bytes.new()
+    let _ = write_reply_head(r, Moment {}, mut keep, raw, head, mut tx)
+    std.text.from_utf8_lossy(tx)
+}
+
+test "the address reaches the app exactly as it was sent" {
+    for (target, want) in [
+        ("/a%20b//c?q=1&r=%2f", "GET /a%20b//c?q=1&r=%2f HTTP/1.1"),
+        ("/api/a%2fb/../../admin%20x?q", "GET /api/admin%20x?q HTTP/1.1"),
+        ("/api/%2e%2e%2fadmin", "GET /admin HTTP/1.1"),
+        ("/x?", "GET /x? HTTP/1.1"),
+        ("//x", "GET //x HTTP/1.1"),
+        ("http://h/y?z", "GET /y?z HTTP/1.1"),
+        ("http://h", "GET / HTTP/1.1"),
+    ] {
+        let out = passed_on("GET $target HTTP/1.1|Host: h||", "10.0.0.1", false)?
+        std.test.assert_eq(target, out.split("\r\n")[0], want)
+    }
+}
+
+test "strip removes the prefix and nothing else" {
+    let route = Route { path: "/api", strip: true, ..target_route() }
+    for (target, want) in [
+        ("/api/users?q=%2f", "GET /users?q=%2f HTTP/1.1"),
+        ("/api", "GET / HTTP/1.1"),
+        ("/api?x", "GET /?x HTTP/1.1"),
+        ("/api/", "GET / HTTP/1.1"),
+        ("/api/@scope%2Fname", "GET /@scope%2Fname HTTP/1.1"),
+        ("/%61pi/a%20b", "GET /a%20b HTTP/1.1"),
+        ("/api/../api/x", "GET /x HTTP/1.1"),
+        ("/api//x", "GET /x HTTP/1.1"),
+        ("/api/%0d%0aX:1", "GET /%0d%0aX:1 HTTP/1.1"),
+        ("/%61pi/%0d%0aX:1", "GET /%0d%0aX:1 HTTP/1.1"),
+        ("/%61pi/a%2Fb", "GET /a%2Fb HTTP/1.1"),
+        ("//api///a%2Fb//c", "GET /a%2Fb//c HTTP/1.1"),
+        ("/api%2Fx?q=1", "GET /x?q=1 HTTP/1.1"),
+        ("/api/a%2F..%2Fb", "GET /b HTTP/1.1"),
+    ] {
+        let out = passed_by(route, "GET $target HTTP/1.1|Host: h||", "10.0.0.1", false)?
+        std.test.assert_eq(target, out.split("\r\n")[0], want)
+    }
+}
+
+test "the log names the visitor behind a trusted proxy and cannot be forged" {
+    let near = received("GET / HTTP/1.1|Host: a|X-Forwarded-For: 1.1.1.1, 5.5.5.5||", "127.0.0.1", true)?
+    assert near.visitor() == "5.5.5.5"
+    let far = received("GET / HTTP/1.1|Host: a|X-Forwarded-For: 5.5.5.5||", "10.0.0.1", false)?
+    assert far.visitor() == "10.0.0.1"
+    let out = std.bytes.Bytes.new()
+    push_visible(mut out, b"a b\x1b[2J\\")
+    assert std.text.from_utf8_lossy(out) == "a\\x20b\\x1B[2J\\x5C"
+}
+
+test "a stranger cannot forge where the request came from" {
+    let out = passed_on("GET / HTTP/1.1|Host: app.x:8080|X-Forwarded-For: 6.6.6.6|X-Forwarded-Proto: https|X-Forwarded-Host: evil|X-Forwarded-Port: 1|X_Forwarded_For: 7.7.7.7|Forwarded: for=8.8.8.8|X-Real-IP: 9.9.9.9|X-Real-Name: kept||", "10.0.0.1", false)?
+    assert out.contains("\r\nX-Forwarded-For: 10.0.0.1\r\n")
+    assert out.contains("\r\nX-Forwarded-Proto: http\r\n")
+    assert out.contains("\r\nX-Forwarded-Host: app.x:8080\r\n")
+    assert out.contains("\r\nHost: app.x:8080\r\n")
+    assert out.contains("\r\nX-Real-Name: kept\r\n")
+    for bad in ["6.6.6.6", "7.7.7.7", "8.8.8.8", "9.9.9.9", "evil", "https", "Forwarded-Port"] {
+        std.test.assert_msg(!out.contains(bad), "$bad got through: $out")
+    }
+}
+
+test "a proxy on this computer is believed" {
+    let out = passed_on("GET / HTTP/1.1|Host: a|X-Forwarded-For: 5.5.5.5|X-Forwarded-Proto: https|X-Forwarded-Host: shop.com|CF-Connecting-IP: 5.5.5.5|X_Forwarded_For: 7.7.7.7||", "127.0.0.1", true)?
+    assert out.contains("\r\nX-Forwarded-For: 5.5.5.5, 127.0.0.1\r\n")
+    assert out.contains("\r\nX-Forwarded-Proto: https\r\n")
+    assert out.contains("\r\nX-Forwarded-Host: shop.com\r\n")
+    assert out.contains("\r\nCF-Connecting-IP: 5.5.5.5\r\n")
+    assert !out.contains("7.7.7.7")
+    assert out.split("X-Forwarded-For").len() == 2
+}
+
+test "connection headers stay between neighbours" {
+    let out = passed_on("GET / HTTP/1.1|Host: a|Connection: keep-alive, X-Secret|X-Secret: 1|Keep-Alive: 5|TE: trailers|Proxy-Authorization: Basic x|Upgrade: h2c|Accept: */*||", "10.0.0.1", false)?
+    for bad in ["X-Secret", "Keep-Alive", "TE:", "Upgrade", "Connection", "Proxy-Authorization"] {
+        std.test.assert_msg(!out.contains(bad), "$bad got through: $out")
+    }
+    assert out.contains("\r\nAccept: */*\r\n")
+}
+
+test "a websocket upgrade is passed on, another protocol is not" {
+    let socket = passed_on("GET / HTTP/1.1|Host: a|Connection: keep-alive, Upgrade|Upgrade: WebSocket|Sec-WebSocket-Key: k||", "10.0.0.1", false)?
+    assert socket.contains("\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n") && socket.contains("Sec-WebSocket-Key: k")
+    let other = passed_on("GET / HTTP/1.1|Host: a|Connection: Upgrade, HTTP2-Settings|Upgrade: h2c|HTTP2-Settings: x||", "10.0.0.1", false)?
+    assert !other.contains("pgrade") && !other.contains("HTTP2")
+}
+
+test "body framing is written again, once" {
+    let sized = passed_on("POST / HTTP/1.1|Host: a|Content-Length: 5||", "10.0.0.1", false)?
+    assert sized.split("Content-Length: 5\r\n").len() == 2
+    let empty = passed_on("POST / HTTP/1.1|Host: a|Content-Length: 0||", "10.0.0.1", false)?
+    assert empty.split("Content-Length: 0\r\n").len() == 2
+    let chunked = passed_on("POST / HTTP/1.1|Host: a|Transfer-Encoding: chunked||", "10.0.0.1", false)?
+    assert chunked.split("Transfer-Encoding: chunked\r\n").len() == 2 && !chunked.contains("Content-Length")
+}
+
+test "a request without a host gets the name of the target" {
+    let out = passed_on("GET / HTTP/1.0||", "10.0.0.1", false)?
+    assert out.contains("\r\nHost: localhost:3000\r\n")
+}
+
+test "the answer keeps the headers of the app" {
+    let out = relayed("GET / HTTP/1.1|Host: a||", "HTTP/1.1 302 Moved|Server: node|Location: http://a/x|Set-Cookie: a=1|Set-Cookie: b=2|Connection: X-Hop|X-Hop: 1|Content-Length: 3||")?
+    assert out.starts_with("HTTP/1.1 302 Found\r\n")
+    for good in ["Server: node", "Location: http://a/x", "Set-Cookie: a=1", "Set-Cookie: b=2", "Content-Length: 3", "Connection: keep-alive"] {
+        std.test.assert_msg(out.contains("\r\n$good\r\n"), "$good is lost: $out")
+    }
+    assert !out.contains("X-Hop")
+}
+
+test "an answer of unknown length is chunked for new clients and closed for old ones" {
+    let new = relayed("GET / HTTP/1.1|Host: a||", "HTTP/1.1 200 OK||")?
+    assert new.contains("Transfer-Encoding: chunked\r\n") && new.contains("Connection: keep-alive")
+    let old = relayed("GET / HTTP/1.0|Host: a||", "HTTP/1.1 200 OK|Transfer-Encoding: chunked||")?
+    assert !old.contains("chunked") && old.contains("Connection: close")
+}
+
+test "HEAD keeps the length of the page it describes" {
+    let out = relayed("HEAD / HTTP/1.1|Host: a||", "HTTP/1.1 200 OK|Content-Length: 77||")?
+    assert out.contains("\r\nContent-Length: 77\r\n")
+}

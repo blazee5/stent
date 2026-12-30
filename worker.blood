@@ -1,0 +1,1295 @@
+namespace stent
+
+@derive(Copy)
+pub struct Listener {
+    pub addr: std.sys.SocketAddr
+    pub fd: i32
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Head
+    Reply
+    Proxy
+    Tunnel
+    Linger
+}
+
+@derive(Copy, Eq)
+priv enum Wait {
+    None
+    Idle
+    Header
+    Body
+    Send
+    Linger
+    Connect
+}
+
+@derive(Copy)
+priv enum Io {
+    Moved(u64)
+    Blocked
+    Ended
+    Failed
+}
+
+@derive(Copy, Eq)
+priv enum Failure {
+    Error
+    Timeout
+    Invalid
+}
+
+priv struct Client {
+    fd: i32
+    gen: u64
+    stage: Stage = .Head
+    name: str
+    trusted: bool
+    conf: Option<u64> = .None
+    rx: std.bytes.Bytes
+    scan: u64 = 0
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    file: Option<FilePart> = .None
+    request: Request
+    keep: bool = true
+    served: bool = false
+    status: u16 = 0
+    wrote: u64 = 0
+    started_ms: u64 = 0
+    target: str = "-"
+    kind: BodyKind = .None
+    left: u64 = 0
+    decoder: http.ChunkedDecoder
+    expect: bool = false
+    from: std.sys.SocketAddr
+    leaving: bool = false
+    again: bool = false
+    out: std.bytes.Bytes
+    out_sent: u64 = 0
+    trimmed: bool = false
+    link: Option<u64> = .None
+    tried: u64 = 0
+    can_read: bool = true
+    can_write: bool = true
+    eof: bool = false
+    moved: bool = false
+    wait: Wait = .None
+    watched: std.sys.Interest
+}
+
+@derive(Copy, Eq)
+priv enum LinkStage {
+    Connecting
+    Head
+    Body
+    Idle
+}
+
+priv struct Link {
+    fd: i32
+    gen: u64
+    stage: LinkStage = .Connecting
+    client: u64
+    conf: u64
+    route: u64
+    peer: u64
+    second: bool
+    last: bool
+    rx: std.bytes.Bytes
+    shape: ReplyShape
+    left: u64 = 0
+    decoder: http.ChunkedDecoder
+    can_read: bool = false
+    can_write: bool = false
+    eof: bool = false
+    cut: bool = false
+    broken: bool = false
+    moved: bool = false
+    reused: bool = false
+    wait: Wait = .None
+    watched: std.sys.Interest
+}
+
+priv struct Installed {
+    live: bool = true
+    config: Config
+    refs: u64 = 0
+    peers: Vec<Vec<PeerState>>
+    idle: Vec<Vec<u64>>
+}
+
+pub struct Change {
+    pub name: str
+    pub up: bool
+}
+
+pub struct Worker {
+    poll: std.sys.Poller
+    connections: u64
+    events: Vec<std.sys.PollEvent> = []
+    confs: Vec<Installed> = []
+    current: u64 = 0
+    clients: Vec<Client> = []
+    free_clients: Vec<u64> = []
+    links: Vec<Link> = []
+    free_links: Vec<u64> = []
+    client_timers: http.TimerWheel
+    link_timers: http.TimerWheel
+    listeners: Vec<Listener> = []
+    accepting: bool = false
+    resume_at: Option<u64> = .None
+    clock: http.DateCache
+    moment: Moment
+    pub draining: bool = false
+    pub changes: Vec<Change> = []
+    pub notes: Vec<str> = []
+    pub log: std.bytes.Bytes
+    second: i64 = -1
+    local: str = ""
+}
+
+priv const MAX_REQUEST_HEAD: u64 = 32_768
+priv const MAX_REPLY_HEAD: u64 = 65_536
+priv const READ_CHUNK: u64 = 16_384
+priv const WINDOW: u64 = 65_536
+priv const FILE_CHUNK: u64 = 1_048_576
+priv const HEADER_MS: u64 = 60_000
+priv const KEEPALIVE_MS: u64 = 75_000
+priv const STALL_MS: u64 = 60_000
+priv const CONNECT_MS: u64 = 5_000
+priv const LINGER_MS: u64 = 5_000
+priv const IDLE_LINK_MS: u64 = 4_000
+priv const ACCEPT_PAUSE_MS: u64 = 500
+priv const ACCEPT_BATCH: u64 = 32
+priv const ROUNDS: u64 = 32
+priv const KIND_CLIENT: u64 = 0
+priv const KIND_LINK: u64 = 1
+priv const KIND_LISTENER: u64 = 2
+priv const SO_KEEPALIVE: i32 = if std.os.linux() { 9 } else { 8 }
+
+priv fn token(kind: u64, gen: u64, slot: u64) -> std.sys.Token {
+    std.sys.Token { raw: kind << 60 | (gen & 0xfff_ffff) << 32 | slot }
+}
+
+priv fn io_error(err: std.sys.IoError) -> Io {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) if code == std.os.EINTR => .Moved(0),
+        _ => .Failed,
+    }
+}
+
+priv fn receive(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Io needs { std.sys.Net } {
+    let sock = std.os.from_raw(fd)
+    let got: Io = try {
+        let n = std.sys.Net.recv_upto(sock, mut into, max)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => io_error(err) }
+    let _ = std.os.into_raw(move sock)
+    got
+}
+
+priv fn transmit(fd: i32, tx: std.bytes.Bytes, from: u64) -> Io needs { std.sys.Net } {
+    let sock = std.os.from_raw(fd)
+    let put: Io = try { .Moved(std.sys.Net.send_from(sock, tx, from)?) } catch { err => io_error(err) }
+    let _ = std.os.into_raw(move sock)
+    put
+}
+
+priv fn transmit_file(fd: i32, part: FilePart) -> Io needs { std.sys.Net, std.sys.Fs } {
+    let sock = std.os.from_raw(fd)
+    let file = std.os.from_raw(part.fd)
+    let put: Io = try {
+        let n = std.sys.Net.sendfile(sock, file, part.at, std.num.min(part.left, FILE_CHUNK))?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => io_error(err) }
+    let _ = std.os.into_raw(move file)
+    let _ = std.os.into_raw(move sock)
+    put
+}
+
+priv fn finish_connect(fd: i32) -> bool needs { std.sys.Net } {
+    let sock = std.os.from_raw(fd)
+    let done = try {
+        std.sys.Net.connect_finish(sock)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move sock)
+    done
+}
+
+priv fn stop_sending(fd: i32) needs { std.sys.Net } {
+    let sock = std.os.from_raw(fd)
+    std.sys.Net.shutdown_write(sock) ?? ()
+    let _ = std.os.into_raw(move sock)
+}
+
+pub fn close_socket(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move std.os.from_raw(fd))
+}
+
+priv fn peer_of(fd: i32) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
+    let sin = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let len = std.os.SockLen { len: 128 }
+    try {
+        std.os.Libc.getpeername(fd, mut sin, mut len)?
+        std.os.sockaddr_decode(sin, len.len)?
+    }
+}
+
+priv fn watch_for_dead_peer(fd: i32) needs { std.os.Libc } {
+    let set: Option<i32> = try std.os.Libc.setsockopt(fd, std.os.SOL_SOCKET, SO_KEEPALIVE, std.os.SockOpt { value: 1 }, 4)
+    let _ = set
+}
+
+priv fn address_text(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip, .. } => std.text.show(ip),
+        .V6 { ip, .. } => std.text.show(ip),
+    }
+}
+
+pub fn Worker.new(move poll: std.sys.Poller, connections: u64) -> Worker {
+    Worker {
+        poll: move poll,
+        connections,
+        client_timers: http.TimerWheel.new(),
+        link_timers: http.TimerWheel.new(),
+        clock: http.DateCache.new(),
+        moment: Moment {},
+        log: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn Worker.tick(mut w: Worker) needs { std.sys.Clock } {
+    let now = w.clock.now()
+    w.moment.ms = now.ms
+    w.moment.date = now.date
+    if !w.confs[w.current].config.log { return }
+    let wall = std.sys.Clock.wall()
+    let second = std.i64.div_floor(wall.ns, 1_000_000_000)
+    if second == w.second { return }
+    w.second = second
+    w.local = std.time.format_civil(std.time.at_offset(wall, std.sys.Clock.zone_offset(wall) ?? 0), "%F %T")
+}
+
+priv fn Worker.record(mut w: Worker, slot: u64) {
+    let line = std.bytes.Bytes.new()
+    line.push_str("${w.local} ")
+    push_visible(mut line, w.clients[slot].request.visitor())
+    if w.clients[slot].request.raw.is_empty() { line.push_str(" - -") } else {
+        line.push_str(" ${http.method_name(w.clients[slot].request.head.method)} ")
+        push_visible(mut line, w.clients[slot].request.authority())
+        push_visible(mut line, http.path_bytes(w.clients[slot].request.raw, w.clients[slot].request.head))
+        push_visible(mut line, w.clients[slot].request.query())
+    }
+    let status: u16 = if w.clients[slot].status == 0 { 499 } else { w.clients[slot].status }
+    line.push_str(" $status ${w.clients[slot].wrote}B ${w.moment.ms - w.clients[slot].started_ms}ms ")
+    push_visible(mut line, w.clients[slot].target)
+    line.push_byte('\n')
+    w.log.push_bytes(line)
+}
+
+pub fn Worker.install(mut w: Worker, config: Config) needs { std.sys.Net, std.sys.Poll } {
+    let peers: Vec<Vec<PeerState>> = []
+    let idle: Vec<Vec<u64>> = []
+    for route in config.routes {
+        peers.push(Vec.filled(route.peers.len(), PeerState {}))
+        idle.push([])
+    }
+    let fresh = Installed { config: config.clone(), peers, idle }
+    let old = w.current
+    let had = w.confs.len() > 0
+    let at = w.confs.len()
+    for i in 0..w.confs.len() {
+        if !w.confs[i].live { at = i }
+    }
+    if at < w.confs.len() { w.confs[at] = fresh } else { w.confs.push(fresh) }
+    w.current = at
+    if had { w.retire(old) }
+}
+
+priv fn Worker.retire(mut w: Worker, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    if at == w.current && !w.draining || !w.confs[at].live || w.confs[at].refs > 0 { return }
+    for route in 0..w.confs[at].idle.len() {
+        while w.confs[at].idle[route].len() > 0 {
+            let link = w.confs[at].idle[route][0]
+            w.close_link(link)
+        }
+    }
+    if at != w.current { w.confs[at].live = false }
+}
+
+pub fn Worker.listen(mut w: Worker, listeners: Vec<Listener>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    w.stop_accepting()
+    w.listeners = listeners.clone()
+    w.start_accepting()
+    for slot in 0..w.clients.len() {
+        let kept = w.clients[slot].fd < 0
+        for l in listeners { if l.addr == w.clients[slot].from { kept = true } }
+        if !kept { w.dismiss(slot) }
+    }
+}
+
+priv fn Worker.dismiss(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    w.clients[slot].leaving = true
+    w.clients[slot].keep = false
+    if w.clients[slot].stage is .Head { w.close_client(slot) }
+}
+
+priv fn Worker.start_accepting(mut w: Worker) needs { std.sys.Poll } {
+    if w.accepting || w.draining { return }
+    w.accepting = true
+    w.resume_at = .None
+    for i in 0..w.listeners.len() {
+        std.sys.Poll.register(mut w.poll, w.listeners[i].fd, token(KIND_LISTENER, 0, i), std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => w.notes.push("cannot watch ${w.listeners[i].addr.text()}"),
+        }
+    }
+}
+
+priv fn Worker.stop_accepting(mut w: Worker) needs { std.sys.Poll } {
+    if !w.accepting { return }
+    w.accepting = false
+    for i in 0..w.listeners.len() { std.sys.Poll.deregister(mut w.poll, w.listeners[i].fd) ?? () }
+}
+
+priv fn Worker.pause_accepting(mut w: Worker, why: str) needs { std.sys.Poll } {
+    w.notes.push("$why, new connections wait")
+    w.stop_accepting()
+    w.resume_at = .Some(w.moment.ms + ACCEPT_PAUSE_MS)
+}
+
+pub fn Worker.is_empty(w: Worker) -> bool { w.clients.len() == w.free_clients.len() }
+
+priv fn Worker.is_full(w: Worker) -> bool {
+    w.clients.len() - w.free_clients.len() + w.links.len() - w.free_links.len() >= w.connections
+}
+
+priv fn Worker.has_room(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !w.is_full() { return true }
+    for conf in 0..w.confs.len() {
+        for route in 0..w.confs[conf].idle.len() {
+            let count = w.confs[conf].idle[route].len()
+            if count == 0 { continue }
+            let link = w.confs[conf].idle[route][count - 1]
+            w.close_link(link)
+            return true
+        }
+    }
+    false
+}
+
+priv fn out_of_resources(code: i32) -> bool { code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM }
+
+priv fn Worker.accept_from(mut w: Worker, index: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    if !w.accepting || index >= w.listeners.len() { return }
+    let from = w.listeners[index]
+    for _ in 0..ACCEPT_BATCH {
+        if !w.has_room() {
+            w.pause_accepting("too many connections (${w.connections} per thread)")
+            return
+        }
+        let sock = std.os.from_raw(from.fd)
+        let got: Result<i32, std.sys.IoError> = try { .Ok(std.os.into_raw(move std.sys.Net.accept_nonblocking(sock)?)) } catch { err => .Err(err) }
+        let _ = std.os.into_raw(move sock)
+        match got {
+            .Ok(fd) => {
+                if peer_of(fd) is .Some(peer) {
+                    watch_for_dead_peer(fd)
+                    w.admit(fd, peer, from.addr)
+                } else { close_socket(fd) }
+            },
+            .Err(err) => match err.kind {
+                .WouldBlock => return,
+                .Other(code) if out_of_resources(code) => {
+                    w.pause_accepting("the system refused a connection (error $code)")
+                    return
+                },
+                _ => continue,
+            },
+        }
+    }
+}
+
+priv fn Worker.admit(mut w: Worker, fd: i32, peer: std.sys.SocketAddr, from: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    let name = address_text(peer)
+    let trusted = is_loopback(peer)
+    let slot = w.free_clients.pop() catch { std.NotFound {} => w.clients.len() }
+    let client = Client {
+        fd,
+        gen: if slot < w.clients.len() { w.clients[slot].gen + 1 } else { 1 },
+        request: blank_request(name, trusted),
+        name,
+        trusted,
+        from,
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        out: std.bytes.Bytes.new(),
+        decoder: http.ChunkedDecoder.new(),
+        watched: std.sys.Interest.empty(),
+    }
+    if slot < w.clients.len() { w.clients[slot] = client } else { w.clients.push(client) }
+    w.drive(slot)
+}
+
+priv fn Worker.close_client(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if w.clients[slot].link is .Some(at) { w.close_link(at) }
+    if w.clients[slot].file is .Some(part) { close_file(part.fd) }
+    if !w.clients[slot].watched.is_empty() { std.sys.Poll.deregister(mut w.poll, w.clients[slot].fd) ?? () }
+    close_socket(w.clients[slot].fd)
+    w.clients[slot].fd = -1
+    w.clients[slot].link = .None
+    w.clients[slot].file = .None
+    w.clients[slot].rx = std.bytes.Bytes.new()
+    w.clients[slot].tx = std.bytes.Bytes.new()
+    w.clients[slot].out = std.bytes.Bytes.new()
+    w.client_timers.set(slot, .None)
+    w.free_clients.push(slot)
+    w.release_conf(slot)
+}
+
+priv fn Worker.release_conf(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(at) = w.clients[slot].conf else { return }
+    if w.confs[at].config.log { w.record(slot) }
+    w.clients[slot].conf = .None
+    w.confs[at].refs -= 1
+    w.retire(at)
+}
+
+priv fn Worker.forget_idle(mut w: Worker, at: u64) {
+    let conf = w.links[at].conf
+    let route = w.links[at].route
+    let place = w.confs[conf].idle[route].len() - 1
+    while w.confs[conf].idle[route][place] != at { place -= 1 }
+    let last = w.confs[conf].idle[route].pop() catch { std.NotFound {} => return }
+    if last != at { w.confs[conf].idle[route][place] = last }
+}
+
+priv fn Worker.close_link(mut w: Worker, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    if w.links[at].stage is .Idle {
+        w.forget_idle(at)
+    } else {
+        w.confs[w.links[at].conf].peers[w.links[at].route][w.links[at].peer].active -= 1
+        w.clients[w.links[at].client].link = .None
+    }
+    if !w.links[at].watched.is_empty() { std.sys.Poll.deregister(mut w.poll, w.links[at].fd) ?? () }
+    close_socket(w.links[at].fd)
+    w.links[at].fd = -1
+    w.links[at].rx = std.bytes.Bytes.new()
+    w.link_timers.set(at, .None)
+    w.free_links.push(at)
+}
+
+priv fn Worker.release_link(mut w: Worker, slot: u64, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let conf = w.links[at].conf
+    let route = w.links[at].route
+    let sent = w.clients[slot].out_sent == w.clients[slot].out.len() && w.clients[slot].kind is .None
+    let clean = w.links[at].shape.reusable && w.links[at].rx.is_empty() && !w.links[at].eof && !w.links[at].broken
+    if !(sent && clean) || conf != w.current || w.draining {
+        w.close_link(at)
+        return
+    }
+    w.confs[conf].peers[route][w.links[at].peer].active -= 1
+    w.clients[slot].link = .None
+    w.links[at].stage = .Idle
+    w.links[at].rx = std.bytes.Bytes.new()
+    w.links[at].wait = .None
+    w.confs[conf].idle[route].push(at)
+    w.settle_link(at)
+}
+
+priv fn wants_read(c: Client) -> bool {
+    if c.eof { return false }
+    match c.stage {
+        .Head | .Linger => true,
+        .Reply => !(c.kind is .None),
+        .Proxy => c.rx.len() < READ_CHUNK && c.out.len() - c.out_sent < WINDOW,
+        .Tunnel => c.out.len() - c.out_sent < WINDOW,
+    }
+}
+
+priv fn wants_write(c: Client) -> bool { c.sent < c.tx.len() || c.file is .Some(_) }
+
+priv fn Worker.drive(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    w.clients[slot].again = false
+    for round in 0..ROUNDS {
+        let moved = w.pull_client(slot)
+        if w.clients[slot].fd < 0 { return }
+        if w.clients[slot].link is .Some(at) {
+            if w.drive_link(slot, at) { moved = true }
+            if w.clients[slot].fd < 0 { return }
+        }
+        if w.push_client(slot) { moved = true }
+        if w.clients[slot].fd < 0 { return }
+        if !moved { break }
+        if round + 1 == ROUNDS {
+            w.clients[slot].again = true
+            w.clients[slot].can_read = false
+            w.clients[slot].can_write = false
+            if w.clients[slot].link is .Some(at) {
+                w.links[at].can_read = false
+                w.links[at].can_write = false
+            }
+        }
+    }
+    w.settle_client(slot)
+    if w.clients[slot].fd < 0 { return }
+    if w.clients[slot].link is .Some(at) { w.settle_link(at) }
+}
+
+priv fn Worker.pull_client(mut w: Worker, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    let moved = false
+    if w.clients[slot].can_read && wants_read(w.clients[slot]) {
+        let fd = w.clients[slot].fd
+        let got = if w.clients[slot].stage is .Tunnel { receive(fd, mut w.clients[slot].out, READ_CHUNK) } else { receive(fd, mut w.clients[slot].rx, READ_CHUNK) }
+        match got {
+            .Moved(n) => {
+                if n < READ_CHUNK { w.clients[slot].can_read = false }
+                w.clients[slot].moved = true
+                moved = true
+            },
+            .Blocked => w.clients[slot].can_read = false,
+            .Ended => {
+                w.clients[slot].eof = true
+                moved = true
+            },
+            .Failed => {
+                w.close_client(slot)
+                return true
+            },
+        }
+    }
+    let eof = w.clients[slot].eof
+    match w.clients[slot].stage {
+        .Head => {
+            if w.begin_request(slot) { return true }
+            if eof { w.close_client(slot) }
+        },
+        .Linger => {
+            w.clients[slot].rx.clear()
+            if eof { w.close_client(slot) }
+        },
+        .Reply => {
+            if w.take_body(slot, false) { moved = true }
+            if eof {
+                w.clients[slot].kind = .None
+                w.clients[slot].keep = false
+            }
+        },
+        .Proxy => {
+            if eof {
+                w.close_client(slot)
+                return true
+            }
+            if w.take_body(slot, true) { moved = true }
+        },
+        .Tunnel => (),
+    }
+    moved
+}
+
+priv fn Worker.begin_request(mut w: Worker, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    if w.clients[slot].scan == 0 {
+        let blank: u64 = 0
+        while blank < w.clients[slot].rx.len() && (w.clients[slot].rx.byte(blank) == '\r' || w.clients[slot].rx.byte(blank) == '\n') { blank += 1 }
+        w.clients[slot].rx.consume(blank)
+    }
+    if w.clients[slot].rx.is_empty() { return false }
+    let limits = http.ConnLimits { max_head: MAX_REQUEST_HEAD, max_headers: 100 }
+    let step = http.next_head(w.clients[slot].rx, mut w.clients[slot].scan, limits)
+    if step is .More { return false }
+    let fault: Option<u16> = .None
+    let request = blank_request(w.clients[slot].name, w.clients[slot].trusted)
+    if std.bytes.starts_with(w.clients[slot].rx, b"HEAD ") { request.head.method = .Head }
+    match step {
+        .Whole { head, end } => {
+            let raw = std.bytes.Bytes.with_capacity(end)
+            raw.push_bytes(w.clients[slot].rx.view_range(0, end))
+            w.clients[slot].rx.consume(end)
+            if read_request(move raw, head, w.clients[slot].name, w.clients[slot].trusted) is .Some(whole) { request = whole } else { fault = .Some(400) }
+            if head.method is .Trace | .Connect { fault = .Some(501) }
+        },
+        .Refused { status, .. } => {
+            fault = .Some(status)
+            w.clients[slot].rx.clear()
+        },
+        .More => (),
+    }
+    let conf = w.current
+    w.confs[conf].refs += 1
+    w.clients[slot].conf = .Some(conf)
+    w.clients[slot].scan = 0
+    w.clients[slot].served = true
+    w.clients[slot].status = 0
+    w.clients[slot].wrote = 0
+    w.clients[slot].started_ms = w.moment.ms
+    w.clients[slot].target = "-"
+    w.clients[slot].keep = request.head.keep_alive && !w.draining && !w.clients[slot].leaving
+    w.clients[slot].left = request.head.content_length
+    w.clients[slot].kind = if request.head.chunked { .Chunked } else if request.head.content_length > 0 { .Sized } else { .None }
+    w.clients[slot].decoder = http.ChunkedDecoder.new()
+    w.clients[slot].expect = request.head.expect_continue && !(w.clients[slot].kind is .None)
+    w.clients[slot].out.clear()
+    w.clients[slot].out_sent = 0
+    w.clients[slot].trimmed = false
+    w.clients[slot].tried = 0
+    w.clients[slot].request = request
+    if fault is .Some(status) { w.refuse(slot, status, "stent cannot accept this request") } else { w.answer(slot, conf) }
+    true
+}
+
+priv fn Worker.refuse(mut w: Worker, slot: u64, status: u16, note: str) {
+    if !(w.clients[slot].kind is .None) || closes_connection(status) { w.clients[slot].keep = false }
+    let tx = std.mem.take(mut w.clients[slot].tx)
+    write_error(w.clients[slot].request, w.moment, w.clients[slot].keep, status, note, mut tx)
+    w.clients[slot].tx = tx
+    w.clients[slot].status = status
+    w.clients[slot].stage = .Reply
+}
+
+priv fn Worker.answer(mut w: Worker, slot: u64, conf: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    let host = w.clients[slot].request.host.clone()
+    let path = w.clients[slot].request.path.clone()
+    let .Some(route) = pick_route(w.confs[conf].config, host, path) else {
+        w.refuse(slot, 404, "stent has no route for $host$path")
+        return
+    }
+    w.clients[slot].request.route = route
+    let .Some(base) = w.confs[conf].config.routes[route].folder.clone() else {
+        if w.clients[slot].request.opaque && (w.clients[slot].request.dotted || w.confs[conf].config.routes[route].strip) {
+            w.refuse(slot, 400, "the path is not text")
+            return
+        }
+        w.begin_proxy(slot, conf, route)
+        return
+    }
+    w.clients[slot].target = base.clone()
+    if w.clients[slot].expect { w.clients[slot].keep = false }
+    let tx = std.mem.take(mut w.clients[slot].tx)
+    let served = serve_folder(base, w.confs[conf].config.routes[route], w.clients[slot].request, w.moment, w.clients[slot].keep, mut tx)
+    w.clients[slot].tx = tx
+    match served {
+        .Reply(status, part) => {
+            w.clients[slot].status = status
+            w.clients[slot].file = part
+            w.clients[slot].stage = .Reply
+        },
+        .Fault(status) => w.refuse(slot, status, "$host$path"),
+    }
+}
+
+priv fn Worker.take_body(mut w: Worker, slot: u64, forward: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if w.clients[slot].kind is .None || w.clients[slot].rx.is_empty() { return false }
+    if w.clients[slot].kind is .Sized {
+        let n = std.num.min(w.clients[slot].left, w.clients[slot].rx.len())
+        if forward { w.clients[slot].out.push_bytes(w.clients[slot].rx.view_range(0, n)) }
+        w.clients[slot].rx.consume(n)
+        w.clients[slot].left -= n
+        if w.clients[slot].left == 0 { w.clients[slot].kind = .None }
+        return n > 0
+    }
+    let plain = std.bytes.Bytes.new()
+    let used: Option<u64> = try w.clients[slot].decoder.feed_bounded(w.clients[slot].rx, mut plain, std.u64.MAX)
+    if used is .Some(n) {
+        w.clients[slot].rx.consume(n)
+        if forward { push_chunk(mut w.clients[slot].out, plain) }
+        if w.clients[slot].decoder.is_done() {
+            w.clients[slot].kind = .None
+            if forward { w.clients[slot].out.push_str("0\r\n\r\n") }
+        }
+        return n > 0
+    }
+    w.clients[slot].kind = .None
+    w.clients[slot].keep = false
+    if !forward { return true }
+    if w.clients[slot].link is .Some(at) {
+        let answered = w.links[at].stage is .Body
+        w.close_link(at)
+        if answered {
+            w.close_client(slot)
+            return true
+        }
+    }
+    w.refuse(slot, 400, "the chunked request body is broken")
+    true
+}
+
+priv fn Worker.push_client(mut w: Worker, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let moved = false
+    let fd = w.clients[slot].fd
+    if w.clients[slot].can_write && w.clients[slot].sent < w.clients[slot].tx.len() {
+        match transmit(fd, w.clients[slot].tx, w.clients[slot].sent) {
+            .Moved(n) => {
+                w.clients[slot].sent += n
+                w.clients[slot].wrote += n
+                w.clients[slot].moved = true
+                moved = true
+            },
+            .Blocked => w.clients[slot].can_write = false,
+            .Ended | .Failed => {
+                w.close_client(slot)
+                return true
+            },
+        }
+        let sent = w.clients[slot].sent
+        if sent == w.clients[slot].tx.len() || sent >= WINDOW {
+            w.clients[slot].tx.consume(sent)
+            w.clients[slot].sent = 0
+        }
+    }
+    if w.clients[slot].can_write && w.clients[slot].tx.is_empty() && w.clients[slot].file is .Some(part) {
+        match transmit_file(fd, part) {
+            .Moved(n) => {
+                w.clients[slot].wrote += n
+                w.clients[slot].moved = true
+                moved = true
+                if n == part.left {
+                    close_file(part.fd)
+                    w.clients[slot].file = .None
+                } else {
+                    w.clients[slot].file = .Some(FilePart { fd: part.fd, at: part.at + n, left: part.left - n })
+                }
+            },
+            .Blocked => w.clients[slot].can_write = false,
+            .Ended | .Failed => {
+                w.close_client(slot)
+                return true
+            },
+        }
+    }
+    if w.clients[slot].stage is .Reply && !wants_write(w.clients[slot]) && (w.clients[slot].kind is .None || !w.clients[slot].keep) {
+        w.finish(slot)
+        return true
+    }
+    moved
+}
+
+priv fn Worker.finish(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let unread = !(w.clients[slot].kind is .None) || !w.clients[slot].rx.is_empty()
+    if !w.clients[slot].keep || w.draining {
+        if !unread || w.clients[slot].eof {
+            w.close_client(slot)
+            return
+        }
+        stop_sending(w.clients[slot].fd)
+        w.clients[slot].stage = .Linger
+        w.clients[slot].rx.clear()
+    } else {
+        w.clients[slot].stage = .Head
+        if !unread {
+            w.clients[slot].rx = std.bytes.Bytes.new()
+            w.clients[slot].tx = std.bytes.Bytes.new()
+            w.clients[slot].out = std.bytes.Bytes.new()
+        }
+    }
+    w.clients[slot].wait = .None
+    w.client_timers.set(slot, .None)
+    w.release_conf(slot)
+    w.clients[slot].request = blank_request(w.clients[slot].name, w.clients[slot].trusted)
+}
+
+priv fn Worker.begin_proxy(mut w: Worker, slot: u64, conf: u64, route: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let out = std.mem.take(mut w.clients[slot].out)
+    write_upstream_head(w.clients[slot].request, w.confs[conf].config.routes[route], w.clients[slot].kind, mut out)
+    w.clients[slot].out = out
+    w.clients[slot].stage = .Proxy
+    if w.clients[slot].expect {
+        w.clients[slot].tx.push_str(CONTINUE_LINE)
+        w.clients[slot].expect = false
+    }
+    w.start_link(slot, conf, route)
+}
+
+priv fn Worker.mark_down(mut w: Worker, conf: u64, route: u64, peer: u64) {
+    if w.confs[conf].peers[route][peer].failed(w.moment.ms) {
+        w.changes.push(Change { name: w.confs[conf].config.routes[route].peers[peer].name.clone(), up: false })
+    }
+}
+
+priv fn Worker.mark_up(mut w: Worker, conf: u64, route: u64, peer: u64) {
+    if w.confs[conf].peers[route][peer].answered() {
+        w.changes.push(Change { name: w.confs[conf].config.routes[route].peers[peer].name.clone(), up: true })
+    }
+}
+
+priv fn Worker.start_link(mut w: Worker, slot: u64, conf: u64, route: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let name = ""
+    loop {
+        let .Some(peer) = choose_peer(mut w.confs[conf].peers[route], w.clients[slot].tried, w.moment.ms) else {
+            w.refuse(slot, 502, "$name is not answering")
+            return
+        }
+        w.clients[slot].tried |= 1u64 << peer.to_u32()
+        name = w.confs[conf].config.routes[route].peers[peer].name.clone()
+        w.clients[slot].target = name.clone()
+        let idle: Option<u64> = .None
+        let left = w.confs[conf].idle[route].len()
+        while left > 0 && idle is .None {
+            left -= 1
+            let link = w.confs[conf].idle[route][left]
+            if w.links[link].peer == peer { idle = .Some(link) }
+        }
+        if idle is .Some(link) {
+            w.forget_idle(link)
+            w.confs[conf].peers[route][peer].active += 1
+            w.links[link].stage = .Head
+            w.links[link].client = slot
+            w.links[link].reused = true
+            w.links[link].can_write = true
+            w.links[link].wait = .None
+            w.link_timers.set(link, .None)
+            w.clients[slot].link = .Some(link)
+            return
+        }
+        if !w.has_room() {
+            w.refuse(slot, 503, "stent has too many connections")
+            return
+        }
+        if w.dial(slot, conf, route, peer, w.confs[conf].peers[route][peer].second, false) { return }
+        w.mark_down(conf, route, peer)
+    }
+}
+
+priv fn Worker.dial(mut w: Worker, slot: u64, conf: u64, route: u64, peer: u64, second: bool, last: bool) -> bool needs { std.sys.Net, std.os.Libc } {
+    let first = w.confs[conf].config.routes[route].peers[peer].addr
+    let other = w.confs[conf].config.routes[route].peers[peer].other
+    let started: Option<i32> = try {
+        match std.sys.Net.connect_start(if second { other ?? first } else { first })? {
+            .Connected(fd) => std.os.into_raw(move fd),
+            .InProgress(fd) => std.os.into_raw(move fd),
+        }
+    }
+    let only = last || other is .None
+    let .Some(fd) = started else {
+        return if only { false } else { w.dial(slot, conf, route, peer, !second, true) }
+    }
+    watch_for_dead_peer(fd)
+    let at = w.free_links.pop() catch { std.NotFound {} => w.links.len() }
+    let link = Link {
+        fd,
+        gen: if at < w.links.len() { w.links[at].gen + 1 } else { 1 },
+        client: slot,
+        conf,
+        route,
+        peer,
+        second,
+        last: only,
+        rx: std.bytes.Bytes.new(),
+        shape: ReplyShape { kind: .None },
+        decoder: http.ChunkedDecoder.new(),
+        watched: std.sys.Interest.empty(),
+    }
+    if at < w.links.len() { w.links[at] = link } else { w.links.push(link) }
+    w.confs[conf].peers[route][peer].active += 1
+    w.clients[slot].link = .Some(at)
+    true
+}
+
+priv fn Worker.fail_link(mut w: Worker, slot: u64, at: u64, why: Failure, text: str) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let conf = w.links[at].conf
+    let route = w.links[at].route
+    let peer = w.links[at].peer
+    let second = w.links[at].second
+    let answered = w.links[at].stage is .Body
+    let stale = w.links[at].reused && why is .Error && w.links[at].rx.is_empty()
+    let redial = w.links[at].stage is .Connecting && !w.links[at].last
+    w.close_link(at)
+    if answered {
+        w.clients[slot].keep = false
+        w.clients[slot].kind = .None
+        w.clients[slot].stage = .Reply
+        return
+    }
+    if redial && w.dial(slot, conf, route, peer, !second, true) { return }
+    if stale { w.clients[slot].tried &= ~(1u64 << peer.to_u32()) } else if !(why is .Invalid) { w.mark_down(conf, route, peer) }
+    let repeatable = w.clients[slot].out_sent == 0 || !(w.clients[slot].request.head.method is .Post | .Patch)
+    let untried = w.clients[slot].tried.popcount() < w.confs[conf].peers[route].len()
+    if untried && repeatable && !w.clients[slot].trimmed && !(why is .Invalid) {
+        w.clients[slot].out_sent = 0
+        w.start_link(slot, conf, route)
+        return
+    }
+    let name = w.confs[conf].config.routes[route].peers[peer].name.clone()
+    w.refuse(slot, if why is .Timeout { 504 } else { 502 }, "$name $text")
+}
+
+priv fn Worker.drive_link(mut w: Worker, slot: u64, at: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    let moved = false
+    let fd = w.links[at].fd
+    if w.links[at].stage is .Connecting {
+        if !w.links[at].can_write { return false }
+        if !finish_connect(fd) {
+            w.fail_link(slot, at, .Error, "is not answering")
+            return true
+        }
+        w.confs[w.links[at].conf].peers[w.links[at].route][w.links[at].peer].second = w.links[at].second
+        w.links[at].stage = .Head
+        w.links[at].can_read = false
+        w.links[at].moved = true
+        moved = true
+    }
+    if w.links[at].can_write && !w.links[at].broken && w.clients[slot].out_sent < w.clients[slot].out.len() {
+        match transmit(fd, w.clients[slot].out, w.clients[slot].out_sent) {
+            .Moved(n) => {
+                w.clients[slot].out_sent += n
+                w.links[at].moved = true
+                moved = true
+            },
+            .Blocked => w.links[at].can_write = false,
+            .Ended | .Failed => {
+                w.links[at].broken = true
+                w.links[at].can_read = true
+                moved = true
+            },
+        }
+        let sent = w.clients[slot].out_sent
+        if sent >= WINDOW || w.clients[slot].stage is .Tunnel && sent == w.clients[slot].out.len() {
+            w.clients[slot].out.consume(sent)
+            w.clients[slot].out_sent = 0
+            w.clients[slot].trimmed = true
+        }
+    }
+    if link_wants_read(w.links[at], w.clients[slot]) && w.links[at].can_read {
+        let direct = w.links[at].stage is .Body && w.links[at].rx.is_empty() && (w.links[at].shape.kind is .Sized || w.links[at].shape.upgraded)
+        let max = if w.links[at].stage is .Body && w.links[at].shape.kind is .Sized { std.num.min(w.links[at].left, WINDOW) } else { READ_CHUNK }
+        let got = if direct { receive(fd, mut w.clients[slot].tx, max) } else { receive(fd, mut w.links[at].rx, max) }
+        match got {
+            .Moved(n) => {
+                if n < max { w.links[at].can_read = false }
+                if direct && w.links[at].shape.kind is .Sized { w.links[at].left -= n }
+                w.links[at].moved = true
+                moved = true
+            },
+            .Blocked => w.links[at].can_read = false,
+            .Ended => {
+                w.links[at].eof = true
+                moved = true
+            },
+            .Failed => {
+                w.links[at].eof = true
+                w.links[at].cut = true
+                moved = true
+            },
+        }
+    }
+    if w.links[at].stage is .Head {
+        if w.read_reply_head(slot, at) { return true }
+        if w.links[at].eof {
+            w.fail_link(slot, at, .Error, "closed the connection without an answer")
+            return true
+        }
+        return moved
+    }
+    if w.links[at].stage is .Body && w.relay_reply(slot, at) { moved = true }
+    moved
+}
+
+priv fn link_wants_read(l: Link, c: Client) -> bool {
+    if l.eof { return false }
+    match l.stage {
+        .Connecting => false,
+        .Head | .Idle => true,
+        .Body => c.tx.len() - c.sent < WINDOW,
+    }
+}
+
+priv fn Worker.read_reply_head(mut w: Worker, slot: u64, at: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let is_head = w.clients[slot].request.head.method is .Head
+    loop {
+        let size = w.links[at].rx.len()
+        let whole = std.bytes.find(w.links[at].rx, 0, size, b"\r\n\r\n") < size
+        if !whole && size < MAX_REPLY_HEAD { return false }
+        let parsed: Option<http.ReplyHeadSpan> = if whole { try http.parse_reply_head_span(w.links[at].rx, is_head) } else { .None }
+        let .Some(head) = parsed else {
+            w.fail_link(slot, at, .Invalid, "sent a broken answer")
+            return true
+        }
+        if head.status < 200 && head.status != 101 {
+            w.links[at].rx.consume(head.body_start)
+            continue
+        }
+        if head.status == 101 && !(wants_websocket(w.clients[slot].request) && opens_websocket(w.links[at].rx, head)) {
+            w.fail_link(slot, at, .Invalid, "switched to another protocol")
+            return true
+        }
+        w.mark_up(w.links[at].conf, w.links[at].route, w.links[at].peer)
+        if w.draining { w.clients[slot].keep = false }
+        let keep = w.clients[slot].keep
+        let tx = std.mem.take(mut w.clients[slot].tx)
+        w.links[at].shape = write_reply_head(w.clients[slot].request, w.moment, mut keep, w.links[at].rx, head, mut tx)
+        w.clients[slot].tx = tx
+        w.clients[slot].keep = keep
+        w.clients[slot].status = head.status
+        w.links[at].rx.consume(head.body_start)
+        w.links[at].left = w.links[at].shape.length
+        w.links[at].decoder = http.ChunkedDecoder.new()
+        w.links[at].stage = .Body
+        if w.links[at].shape.upgraded {
+            w.clients[slot].stage = .Tunnel
+            w.clients[slot].keep = false
+            w.clients[slot].kind = .None
+            w.clients[slot].out.push_bytes(w.clients[slot].rx)
+            w.clients[slot].rx.clear()
+        }
+        return true
+    }
+}
+
+priv fn Worker.relay_reply(mut w: Worker, slot: u64, at: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    if w.links[at].shape.upgraded { return w.relay_tunnel(slot, at) }
+    let moved = false
+    let done = false
+    match w.links[at].shape.kind {
+        .None => done = true,
+        .Sized => {
+            let n = std.num.min(w.links[at].left, w.links[at].rx.len())
+            if n > 0 {
+                w.clients[slot].tx.push_bytes(w.links[at].rx.view_range(0, n))
+                w.links[at].rx.consume(n)
+                w.links[at].left -= n
+                moved = true
+            }
+            done = w.links[at].left == 0
+        },
+        .Chunked => if !w.links[at].rx.is_empty() {
+            let plain = std.bytes.Bytes.new()
+            let used: Option<u64> = try w.links[at].decoder.feed_bounded(w.links[at].rx, mut plain, std.u64.MAX)
+            let .Some(n) = used else {
+                w.fail_link(slot, at, .Invalid, "sent a broken answer")
+                return true
+            }
+            w.links[at].rx.consume(n)
+            if w.links[at].shape.rechunk { push_chunk(mut w.clients[slot].tx, plain) } else { w.clients[slot].tx.push_bytes(plain) }
+            done = w.links[at].decoder.is_done()
+            moved = n > 0
+        },
+        .UntilClose => {
+            if !w.links[at].rx.is_empty() {
+                if w.links[at].shape.rechunk { push_chunk(mut w.clients[slot].tx, w.links[at].rx) } else { w.clients[slot].tx.push_bytes(w.links[at].rx) }
+                w.links[at].rx.clear()
+                moved = true
+            }
+            done = w.links[at].eof && !w.links[at].cut
+        },
+    }
+    if done {
+        if w.links[at].shape.rechunk { w.clients[slot].tx.push_str("0\r\n\r\n") }
+        w.release_link(slot, at)
+        w.clients[slot].stage = .Reply
+        return true
+    }
+    if w.links[at].eof {
+        w.fail_link(slot, at, .Error, "closed the connection in the middle of an answer")
+        return true
+    }
+    moved
+}
+
+priv fn Worker.relay_tunnel(mut w: Worker, slot: u64, at: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let moved = false
+    if !w.links[at].rx.is_empty() {
+        w.clients[slot].tx.push_bytes(w.links[at].rx)
+        w.links[at].rx.clear()
+        moved = true
+    }
+    let down = w.links[at].eof && w.clients[slot].sent == w.clients[slot].tx.len()
+    let up = w.clients[slot].eof && w.clients[slot].out_sent == w.clients[slot].out.len()
+    if down || up || w.links[at].broken {
+        w.close_client(slot)
+        return true
+    }
+    moved
+}
+
+priv fn blend(want_read: bool, want_write: bool, can_read: bool, can_write: bool, watched: std.sys.Interest) -> std.sys.Interest {
+    let next = std.sys.Interest.empty()
+    if !can_read && (want_read || watched.contains(.Readable)) { next = next.with(.Readable) }
+    if !can_write && (want_write || watched.contains(.Writable)) { next = next.with(.Writable) }
+    next
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, tag: std.sys.Token, mut watched: std.sys.Interest, next: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    if watched == next { return true }
+    let ok = try {
+        if next.is_empty() {
+            std.sys.Poll.deregister(mut poll, fd)?
+        } else if watched.is_empty() {
+            std.sys.Poll.register(mut poll, fd, tag, next)?
+        } else {
+            std.sys.Poll.modify(mut poll, fd, tag, next)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok { watched = next }
+    ok
+}
+
+priv fn client_interest(c: Client) -> std.sys.Interest { blend(wants_read(c), c.again || wants_write(c), c.can_read, c.can_write, c.watched) }
+
+priv fn client_wait(c: Client) -> Wait {
+    match c.stage {
+        .Head => if c.served && c.rx.is_empty() { .Idle } else { .Header },
+        .Linger => .Linger,
+        .Reply => if wants_write(c) { .Send } else { .Body },
+        .Proxy => if wants_write(c) { .Send } else if !(c.kind is .None) && c.out_sent == c.out.len() { .Body } else { .None },
+        .Tunnel => if wants_write(c) { .Send } else { .None },
+    }
+}
+
+priv fn span_of(wait: Wait) -> Option<u64> {
+    match wait {
+        .None => .None,
+        .Idle => .Some(KEEPALIVE_MS),
+        .Header => .Some(HEADER_MS),
+        .Body | .Send => .Some(STALL_MS),
+        .Linger => .Some(LINGER_MS),
+        .Connect => .Some(CONNECT_MS),
+    }
+}
+
+priv fn Worker.settle_client(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let next = client_interest(w.clients[slot])
+    let wait = client_wait(w.clients[slot])
+    if !watch(mut w.poll, w.clients[slot].fd, token(KIND_CLIENT, w.clients[slot].gen, slot), mut w.clients[slot].watched, next) {
+        w.notes.push("cannot watch a client connection")
+        w.close_client(slot)
+        return
+    }
+    let progressed = w.clients[slot].moved && (wait is .Send | .Body)
+    w.clients[slot].moved = false
+    if wait == w.clients[slot].wait && !progressed { return }
+    w.clients[slot].wait = wait
+    w.client_timers.set(slot, if span_of(wait) is .Some(ms) { .Some(w.moment.ms + ms) } else { .None })
+}
+
+priv fn Worker.settle_link(mut w: Worker, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let idle = w.links[at].stage is .Idle
+    let slot = w.links[at].client
+    let connecting = w.links[at].stage is .Connecting
+    let pending = !idle && !w.links[at].broken && w.clients[slot].out_sent < w.clients[slot].out.len()
+    let reads = idle || link_wants_read(w.links[at], w.clients[slot])
+    if idle { w.links[at].can_read = false }
+    let next = blend(reads, connecting || pending, w.links[at].can_read, w.links[at].can_write, w.links[at].watched)
+    if !watch(mut w.poll, w.links[at].fd, token(KIND_LINK, w.links[at].gen, at), mut w.links[at].watched, next) {
+        w.notes.push("cannot watch a target connection")
+        if idle { w.close_link(at) } else { w.close_client(slot) }
+        return
+    }
+    let wait: Wait = if idle { .Idle } else if connecting { .Connect } else if pending { .Send } else { .None }
+    let progressed = w.links[at].moved && wait is .Send
+    w.links[at].moved = false
+    if wait == w.links[at].wait && !progressed { return }
+    w.links[at].wait = wait
+    let span: Option<u64> = if idle { .Some(IDLE_LINK_MS) } else { span_of(wait) }
+    w.link_timers.set(at, if span is .Some(ms) { .Some(w.moment.ms + ms) } else { .None })
+}
+
+priv fn Worker.client_expired(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    if w.clients[slot].fd < 0 { return }
+    let waited_for_body = w.clients[slot].stage is .Proxy && w.clients[slot].wait is .Body
+    let answered = if w.clients[slot].link is .Some(at) { w.links[at].stage is .Body } else { false }
+    w.clients[slot].wait = .None
+    if !waited_for_body || answered {
+        w.close_client(slot)
+        return
+    }
+    if w.clients[slot].link is .Some(at) { w.close_link(at) }
+    w.refuse(slot, 408, "the request body did not arrive")
+    w.drive(slot)
+}
+
+priv fn Worker.link_expired(mut w: Worker, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    if w.links[at].fd < 0 { return }
+    if w.links[at].stage is .Idle {
+        w.close_link(at)
+        return
+    }
+    let slot = w.links[at].client
+    if w.clients[slot].stage is .Tunnel {
+        w.close_client(slot)
+        return
+    }
+    w.fail_link(slot, at, .Timeout, if w.links[at].stage is .Connecting { "is not answering" } else { "does not read the request" })
+    if w.clients[slot].fd >= 0 { w.drive(slot) }
+}
+
+priv fn Worker.dispatch(mut w: Worker, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    let raw = ev.token.raw
+    let slot = raw & 0xffff_ffff
+    let gen = raw >> 32 & 0xfff_ffff
+    let ended = ev.hangup || ev.error
+    match raw >> 60 {
+        KIND_LISTENER => w.accept_from(slot),
+        KIND_CLIENT => {
+            if slot >= w.clients.len() || w.clients[slot].fd < 0 || w.clients[slot].gen & 0xfff_ffff != gen { return }
+            if ended && w.clients[slot].can_read && !(w.clients[slot].stage is .Head | .Linger) {
+                w.close_client(slot)
+                return
+            }
+            if ev.readable || ended { w.clients[slot].can_read = true }
+            if ev.writable || ended { w.clients[slot].can_write = true }
+            w.drive(slot)
+        },
+        KIND_LINK => {
+            if slot >= w.links.len() || w.links[slot].fd < 0 || w.links[slot].gen & 0xfff_ffff != gen { return }
+            if w.links[slot].stage is .Idle { return }
+            if ev.readable || ended { w.links[slot].can_read = true }
+            if ev.writable || ended { w.links[slot].can_write = true }
+            w.drive(w.links[slot].client)
+        },
+        _ => (),
+    }
+}
+
+pub fn Worker.turn(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let due: Option<u64> = w.resume_at
+    for next in [w.client_timers.next_cached(), w.link_timers.next_cached()] {
+        if next is .Some(at) { due = .Some(std.num.min(at, due ?? at)) }
+    }
+    let timeout: Option<u64> = if due is .Some(at) { .Some(if at > w.moment.ms { (at - w.moment.ms) * 1_000_000 } else { 0 }) } else { .None }
+    std.sys.Poll.wait(mut w.poll, mut w.events, timeout)?
+    w.tick()
+    let woken = false
+    for i in 0..w.events.len() {
+        let ev = w.events[i]
+        let at = ev.token.raw & 0xffff_ffff
+        if ev.token.raw >> 60 == KIND_LINK && w.links[at].fd >= 0 && w.links[at].stage is .Idle { w.close_link(at) }
+    }
+    for i in 0..w.events.len() {
+        let ev = w.events[i]
+        if ev.token == std.sys.WAKE_TOKEN { woken = true } else { w.dispatch(ev) }
+    }
+    while w.client_timers.pop_due(w.moment.ms) is .Some(slot) { w.client_expired(slot) }
+    while w.link_timers.pop_due(w.moment.ms) is .Some(at) { w.link_expired(at) }
+    if w.resume_at is .Some(at) {
+        if at <= w.moment.ms { w.start_accepting() }
+    }
+    woken
+}
+
+pub fn Worker.drain(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if w.draining { return }
+    w.stop_accepting()
+    w.draining = true
+    w.resume_at = .None
+    for slot in 0..w.clients.len() {
+        if w.clients[slot].fd >= 0 && w.clients[slot].stage is .Head && w.clients[slot].rx.is_empty() { w.close_client(slot) }
+    }
+    w.retire(w.current)
+}
+
+pub fn Worker.close(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    w.stop_accepting()
+    w.draining = true
+    for slot in 0..w.clients.len() {
+        if w.clients[slot].fd >= 0 { w.close_client(slot) }
+    }
+    for at in 0..w.links.len() {
+        if w.links[at].fd >= 0 { w.close_link(at) }
+    }
+    std.sys.Poll.close(mut w.poll) ?? ()
+}

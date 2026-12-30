@@ -1,0 +1,145 @@
+namespace stent
+
+priv fn read(text: str) -> Config needs { std.sys.Fs, std.sys.Dns } fails { Refused, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/site/public")?
+    parse_config(text, "stent.conf", "/site")?
+}
+
+priv fn complaint(text: str) -> str needs { std.sys.Fs, std.sys.Dns } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/site/public")?
+    let conf = parse_config(text, "stent.conf", "/site") catch { Refused { text: why } => return why }
+    "accepted ${conf.routes.len()}"
+}
+
+test "the example from the help text is read as written" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        let conf = read(":8080\napp.localhost    -> 3000\napi.localhost    -> 3001 3002  # two copies\nlocalhost/files  -> ./public\n")?
+        assert conf.listens[0].addr.text() == "127.0.0.1:8080" && !conf.listens[0].optional
+        assert conf.listens[1].addr.text() == "[::1]:8080" && conf.listens[1].optional
+        assert conf.listens.len() == 2 && conf.routes.len() == 3
+        assert conf.routes[0].peers[0].addr.text() == "127.0.0.1:3000"
+        assert conf.routes[0].peers[0].other == .Some(std.sys.SocketAddr.localhost_v6(3000))
+        assert conf.routes[1].peers.len() == 2 && conf.routes[1].peers[1].name == "localhost:3002"
+        assert conf.routes[2].host == "localhost" && conf.routes[2].path == "/files"
+        assert (conf.routes[2].folder ?? "") == "/site/public"
+    }
+}
+
+test "only a star opens the port to other computers" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        for (line, want) in [(":80", "127.0.0.1:80"), ("*:80", "0.0.0.0:80"), ("10.0.0.5:80", "10.0.0.5:80"), ("[::1]:80", "[::1]:80")] {
+            let conf = read("$line\n* -> 3000")?
+            std.test.assert_eq(line, conf.listens[0].addr.text(), want)
+        }
+    }
+}
+
+test "spaces around the arrow, tabs and Windows line ends do not matter" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        let conf = read(":8080\r\n\r\nApp.Localhost->3000\r\n/files/\t->\t./public\r\n")?
+        assert conf.routes[0].host == "app.localhost" && conf.routes[0].peers.len() == 1
+        assert conf.routes[1].host == "" && conf.routes[1].path == "/files"
+    }
+}
+
+test "the number of threads is optional" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        assert read(":80\n* -> 1")?.threads is .None
+        assert read("threads 4\n:80\n* -> 1")?.threads == .Some(4)
+    }
+}
+
+test "targets by name are looked up" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("app.lan", ["fd00::5", "10.0.0.5"])
+        let conf = read(":80\n* -> app.lan:9000 10.1.1.1:80 [::1]:81")?
+        let peers = conf.routes[0].peers
+        assert peers[0].addr.text() == "[fd00::5]:9000" && peers[0].other is .Some(second) && second.text() == "10.0.0.5:9000"
+        assert peers[1].addr.text() == "10.1.1.1:80" && peers[1].other is .None
+        assert peers[2].addr.text() == "[::1]:81"
+    }
+}
+
+test "mistakes are refused with the line and a way out" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        for (text, want) in [
+            ("", "stent.conf: no port to listen on"),
+            (":80", "stent.conf: no routes"),
+            ("* -> 3000", "stent.conf: no port to listen on"),
+            (":80\n\na.b 3000", "stent.conf:3: expected"),
+            (":80\na.b ->", "stent.conf:2: expected"),
+            (":80\n-> 3000", "stent.conf:2: expected"),
+            (":80\na b -> 3000", "stent.conf:2: expected"),
+            (":0\n* -> 3000", "stent.conf:1: expected"),
+            (":70000\n* -> 3000", "stent.conf:1: expected"),
+            (":80\nhttp://a.b -> 3000", "stent.conf:2: write the address without http://"),
+            (":80\na.b:80 -> 3000", "stent.conf:2: \"a.b:80\" is not a host name (the port goes on its own line"),
+            (":80\na..b -> 3000", "stent.conf:2: \"a..b\" is not a host name"),
+            (":80\na.*.b -> 3000", "stent.conf:2: \"a.*.b\" is not a host name"),
+            (":80\na.b/../c -> 3000", "stent.conf:2: bad path"),
+            (":80\n* -> https://a.b", "stent.conf:2: https targets are not supported"),
+            (":80\n* -> http://a.b:1", "stent.conf:2: write \"a.b:1\" without http://"),
+            (":80\n* -> a.b", "stent.conf:2: \"a.b\" is not a port"),
+            (":80\n* -> nowhere.lan:1", "stent.conf:2: cannot find the host \"nowhere.lan\""),
+            (":80\n* -> ./none", "stent.conf:2: there is no folder"),
+            (":80\n* -> ./public 3000", "stent.conf:2: a folder must be the only target"),
+            (":80\na.b/x -> 1\nA.B/x/ -> 2", "stent.conf:3: the same route is already on line 2"),
+            (":3000\n* -> 3000", "stent.conf:2: localhost:3000 is stent itself"),
+            ("[::1]:3000\n* -> 3000", "stent.conf:2: localhost:3000 is stent itself"),
+            (":80\na.b/x?y -> 1", "stent.conf:2: a route takes only a host and a path"),
+            ("*:3000\n* -> [::1]:3000", "stent.conf:2: [::1]:3000 is stent itself"),
+            ("10.0.0.5:3000\n* -> 3000", "accepted 1"),
+            (":80\n* -> 1\nthreads", "stent.conf:3: threads needs a number from 1 to 64"),
+            (":80\n* -> 1\nthreads 4 8", "stent.conf:3: threads needs a number from 1 to 64"),
+            (":80\n* -> 1\nthreads 0", "stent.conf:3: threads needs a number from 1 to 64"),
+            (":80\n* -> 1\nthreads 65", "stent.conf:3: threads needs a number from 1 to 64"),
+            (":80\n* -> 1\nthreads many", "stent.conf:3: threads needs a number from 1 to 64"),
+            (":80\n* -> 1\nthreads 2\nthreads 3", "stent.conf:4: threads is already set above"),
+            (":80\nthreads -> 1", "accepted 1"),
+            (":80\nlog -> 1", "accepted 1"),
+            (":80\nlog\na.b/x -> 1 strip\na.b -> ./public spa", "accepted 2"),
+            (":80\na.b -> 1 strip", "stent.conf:2: strip is for a path that goes to a port"),
+            (":80\na.b/x -> ./public strip", "stent.conf:2: strip is for a path that goes to a port"),
+            (":80\na.b -> 1 spa", "stent.conf:2: spa is for a folder"),
+            (":80\na.b -> spa", "stent.conf:2: \"spa\" is not a port"),
+        ] {
+            let got = complaint(text)?
+            std.test.assert_eq(text, if got.starts_with(want) { want.clone() } else { got }, want)
+        }
+    }
+}
+
+test "the closest route wins" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        let conf = read(":80\n* -> 1\n/api -> 2\n*.b.c -> 3\n*.a.b.c -> 4\nx.a.b.c -> 5\nx.a.b.c/api -> 6\nx.a.b.c/api/v2 -> 7\nonly.path/in -> 8")?
+        for (host, path, want) in [
+            ("other", "/", 1u16),
+            ("other", "/api", 2),
+            ("other", "/api/x", 2),
+            ("other", "/apis", 1),
+            ("z.b.c", "/api", 3),
+            ("b.c", "/", 1),
+            ("z.a.b.c", "/", 4),
+            ("q.z.a.b.c", "/", 4),
+            ("x.a.b.c", "/", 5),
+            ("x.a.b.c", "/api/", 6),
+            ("x.a.b.c", "/api/v2/y", 7),
+            ("x.a.b.c", "/api/v22", 6),
+            ("only.path", "/in/x", 8),
+            ("only.path", "/out", 1),
+            ("", "/", 1),
+        ] {
+            let at = pick_route(conf, host, path)
+            std.test.assert_eq("$host$path", if at is .Some(i) { conf.routes[i].peers[0].addr.port() } else { 0 }, want)
+        }
+    }
+}
+
+test "a request nobody asked for has no route" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory } {
+        let conf = read(":80\na.b/x -> 1")?
+        assert pick_route(conf, "a.b", "/x") == .Some(0)
+        assert pick_route(conf, "a.b", "/y") is .None
+        assert pick_route(conf, "c.d", "/x") is .None
+    }
+}

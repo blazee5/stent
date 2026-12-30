@@ -1,0 +1,46 @@
+namespace stent
+
+@derive(Copy)
+pub struct PeerState {
+    pub active: u64 = 0
+    pub turn: u64 = 0
+    pub rest_until: u64 = 0
+    pub second: bool = false
+}
+
+priv const REST_MS: u64 = 5_000
+
+priv fn lightest(states: Vec<PeerState>, tried: u64, now_ms: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..states.len() {
+        if tried >> i.to_u32() & 1 == 1 || states[i].rest_until > now_ms { continue }
+        if best is .Some(top) {
+            if (states[i].active, states[i].turn) >= (states[top].active, states[top].turn) { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+pub fn choose_peer(mut states: Vec<PeerState>, tried: u64, now_ms: u64) -> Option<u64> {
+    let found = lightest(states, tried, now_ms)
+    if found is .None { found = lightest(states, tried, std.u64.MAX) }
+    let .Some(at) = found else { return .None }
+    let last: u64 = 0
+    for state in states { last = std.num.max(last, state.turn) }
+    states[at].turn = last + 1
+    if states[at].rest_until > 0 { states[at].rest_until = now_ms + REST_MS }
+    .Some(at)
+}
+
+pub fn PeerState.failed(mut s: PeerState, now_ms: u64) -> bool {
+    let news = s.rest_until == 0
+    s.rest_until = now_ms + REST_MS
+    news
+}
+
+pub fn PeerState.answered(mut s: PeerState) -> bool {
+    let news = s.rest_until > 0
+    s.rest_until = 0
+    news
+}

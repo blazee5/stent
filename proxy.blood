@@ -1,0 +1,173 @@
+namespace stent
+
+@derive(Copy, Eq)
+pub enum BodyKind {
+    None
+    Sized
+    Chunked
+    UntilClose
+}
+
+@derive(Copy)
+pub struct ReplyShape {
+    pub kind: BodyKind
+    pub length: u64 = 0
+    pub rechunk: bool = false
+    pub reusable: bool = false
+    pub upgraded: bool = false
+}
+
+pub const CONTINUE_LINE: str = "HTTP/1.1 100 Continue\r\n\r\n"
+
+priv const REQUEST_DROPPED: [str; 11] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "content-length",
+    "upgrade",
+    "expect",
+]
+
+priv const REPLY_DROPPED: [str; 9] = [
+    "date",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "content-length",
+    "upgrade",
+    "trailer",
+    "proxy-connection",
+    "proxy-authenticate",
+]
+
+priv const REWRITTEN: [str; 3] = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]
+
+priv fn listed(names: [str], name: [u8]) -> bool {
+    for known in names {
+        if same_name(name, known) { return true }
+    }
+    false
+}
+
+priv fn has_token(value: [u8], token: [u8]) -> bool {
+    let at: u64 = 0
+    while at < value.len() {
+        let comma = std.bytes.find_byte(value, at, value.len(), ',')
+        let from = at
+        let to = comma
+        while from < to && http.is_ows(value[from]) { from += 1 }
+        while to > from && http.is_ows(value[to - 1]) { to -= 1 }
+        if std.bytes.eq_ignore_ascii_case(value, from, to, std.text.from_utf8_lossy(token)) { return true }
+        at = comma + 1
+    }
+    false
+}
+
+priv fn is_forwarding(name: [u8], trusted: bool) -> bool {
+    if name.is_empty() || !(name[0] is 'x' | 'X' | 'f' | 'F') { return false }
+    let text = std.text.from_utf8_lossy(name).lower()
+    let plain = text.replace("_", "-")
+    if !(plain == "forwarded" || plain == "x-real-ip" || plain.starts_with("x-forwarded-")) { return false }
+    !trusted || text != plain || listed(REWRITTEN, name)
+}
+
+priv fn push_forwarded(r: Request, host: [u8], mut out: std.bytes.Bytes) {
+    let chain = if r.trusted { r.joined("x-forwarded-for") } else { std.bytes.Bytes.new() }
+    if !chain.is_empty() { chain.push_str(", ") }
+    chain.push_str(r.client)
+    push_field(mut out, "X-Forwarded-For", chain)
+    let scheme = if r.trusted { r.header("x-forwarded-proto") ?? "http" } else { "http" }
+    push_field(mut out, "X-Forwarded-Proto", scheme)
+    let given = if r.trusted { r.joined("x-forwarded-host") } else { std.bytes.Bytes.new() }
+    if given.is_empty() { push_field(mut out, "X-Forwarded-Host", host) } else { push_field(mut out, "X-Forwarded-Host", given) }
+}
+
+pub fn wants_websocket(r: Request) -> bool { r.head.upgrade && same_name(r.joined("upgrade"), "websocket") }
+
+pub fn opens_websocket(rx: [u8], head: http.ReplyHeadSpan) -> bool {
+    let connection = joined_header(rx, head.head_start, head.head_end, "connection")
+    has_token(connection, b"upgrade") && same_name(joined_header(rx, head.head_start, head.head_end, "upgrade"), "websocket")
+}
+
+pub fn write_upstream_head(r: Request, route: Route, body: BodyKind, mut out: std.bytes.Bytes) {
+    out.push_str(http.method_name(r.head.method))
+    out.push_byte(' ')
+    if route.strip { push_stripped_path(mut out, r, route.path) } else if r.dotted { push_escaped_path(mut out, r.path) } else { out.push_bytes(http.path_bytes(r.raw, r.head)) }
+    out.push_bytes(r.query())
+    out.push_str(" HTTP/1.1\r\n")
+    let host = std.bytes.Bytes.new()
+    host.push_bytes(r.authority())
+    if host.is_empty() { host.push_str(route.peers[0].name) }
+    push_field(mut out, "Host", host)
+    push_forwarded(r, host, mut out)
+    if wants_websocket(r) { out.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n") }
+    match body {
+        .Sized => push_length(mut out, r.head.content_length),
+        .Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
+        .None | .UntilClose => if r.header("content-length") is .Some(_) { push_length(mut out, 0) },
+    }
+    let connection = r.joined("connection")
+    let at = r.head.headers.off.to_u64()
+    let end = at + r.head.headers.len.to_u64()
+    while next_header(r.raw, mut at, end) is .Some(line) {
+        let name = span_bytes(r.raw, line.name)
+        if listed(REQUEST_DROPPED, name) || is_forwarding(name, r.trusted) || has_token(connection, name) { continue }
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(span_bytes(r.raw, line.value))
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+}
+
+pub fn write_reply_head(r: Request, m: Moment, mut keep: bool, rx: [u8], head: http.ReplyHeadSpan, mut tx: std.bytes.Bytes) -> ReplyShape {
+    let shape = ReplyShape { kind: .None, upgraded: head.status == 101 }
+    match head.framing {
+        .Empty => (),
+        .Chunked => shape.kind = .Chunked,
+        .Sized(length) => {
+            shape.kind = if length > 0 { .Sized } else { .None }
+            shape.length = length
+        },
+        .UntilClose => shape.kind = .UntilClose,
+    }
+    let connection = joined_header(rx, head.head_start, head.head_end, "connection")
+    shape.reusable = head.minor >= 1 && !(shape.kind is .UntilClose) && !has_token(connection, b"close")
+    if (shape.kind is .Chunked | .UntilClose) && !shape.upgraded {
+        if r.head.minor == 0 { keep = false } else { shape.rechunk = true }
+    }
+    begin_head(m, head.status, mut tx)
+    let at = head.head_start
+    while next_header(rx, mut at, head.head_end) is .Some(line) {
+        let name = span_bytes(rx, line.name)
+        let value = span_bytes(rx, line.value)
+        if same_name(name, "content-length") && head.framing is .Empty && r.head.method is .Head && head.status != 204 { push_field(mut tx, "Content-Length", value) }
+        if same_name(name, "upgrade") && shape.upgraded { push_field(mut tx, "Upgrade", value) }
+        if listed(REPLY_DROPPED, name) || has_token(connection, name) { continue }
+        tx.push_bytes(name)
+        tx.push_str(": ")
+        tx.push_bytes(value)
+        tx.push_str("\r\n")
+    }
+    if shape.upgraded {
+        tx.push_str("Connection: Upgrade\r\n\r\n")
+        return shape
+    }
+    if head.framing is .Sized(length) { push_length(mut tx, length) }
+    if shape.rechunk { tx.push_str("Transfer-Encoding: chunked\r\n") }
+    end_head(keep, mut tx)
+    shape
+}
+
+pub fn push_chunk(mut out: std.bytes.Bytes, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    out.push_hex(bytes.len(), 0, .Lower)
+    out.push_str("\r\n")
+    out.push_bytes(bytes)
+    out.push_str("\r\n")
+}

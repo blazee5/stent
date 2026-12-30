@@ -1,0 +1,45 @@
+namespace stent
+
+priv const VERSION: str = "stent 0.1.0"
+
+priv const USAGE: str = "A small HTTP proxy.\n\nUsage:\n  stent [FILE]         run with the settings from FILE (default: stent.conf)\n  stent check [FILE]   check the settings and exit\n\nSettings:\n  :8080                              listen on this computer only\n  *:8080                             listen on every address\n  app.localhost    -> 3000           pass to a local port\n  api.localhost    -> 3001 3002      spread between several\n  localhost/files  -> ./public       serve a folder\n\nMore:\n  localhost/api  -> 3000 strip       send /api/users as /users\n  app.localhost  -> ./dist spa       answer unknown pages with index.html\n  log                                print every request\n  threads 4                          use more than one processor core (after a restart)\n\nThe file is read again as soon as it is saved.\n"
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { Refused } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => fail Refused { text: "cannot write the output" } }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Limits } fails { Refused } {
+    let first = args.get_cloned(0) ?? ""
+    if first == "--help" || first == "-h" {
+        print("$VERSION\n$USAGE")?
+        return
+    }
+    if first == "--version" {
+        print(VERSION)?
+        return
+    }
+    let checking = first == "check"
+    let at: u64 = if checking { 1 } else { 0 }
+    let file = args.get_cloned(at) ?? "stent.conf"
+    if file.starts_with("-") || args.len() > at + 1 { fail Refused { text: "unknown arguments, see stent --help" } }
+    if !checking {
+        serve(file)?
+        return
+    }
+    let conf = load_config(read_config(file)?, file)?
+    print("$file is fine, routes: ${conf.routes.len()}")?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Env } {
+    provide { std.os.Libc, Limits, std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Refused { text } => {
+                std.sys.Stdio.eprintln("stent: $text")
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,249 @@
+namespace stent
+
+pub struct Refused {
+    pub text: str
+}
+
+@derive(Copy)
+pub struct Listen {
+    pub addr: std.sys.SocketAddr
+    pub optional: bool = false
+}
+
+pub struct Peer {
+    pub name: str
+    pub addr: std.sys.SocketAddr
+    pub other: Option<std.sys.SocketAddr> = .None
+}
+
+pub struct Route {
+    pub line: u64
+    pub host: str
+    pub path: str
+    pub folder: Option<str> = .None
+    pub peers: Vec<Peer> = []
+    pub strip: bool = false
+    pub spa: bool = false
+}
+
+pub struct Config {
+    pub listens: Vec<Listen> = []
+    pub routes: Vec<Route> = []
+    pub threads: Option<u64> = .None
+    pub log: bool = false
+}
+
+pub const MAX_PEERS: u64 = 64
+priv const MAX_THREADS: u64 = 64
+
+priv fn words_of(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in line.replace("->", " -> ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if word.starts_with("#") { break }
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    words
+}
+
+priv fn parse_port(text: str) -> Option<u16> {
+    let bytes: [u8] = text
+    if bytes.is_empty() || bytes.len() > 5 { return .None }
+    let port: u64 = 0
+    for c in bytes {
+        if c < '0' || c > '9' { return .None }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    if port == 0 || port > 65_535 { .None } else { .Some(port.to_u16()) }
+}
+
+priv fn parse_listen(word: str) -> Option<Vec<Listen>> {
+    let all = word.starts_with("*:")
+    if !all && !word.starts_with(":") {
+        let given: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(word)
+        let .Some(addr) = given else { return .None }
+        return if addr.port() == 0 { .None } else { .Some([Listen { addr }]) }
+    }
+    let .Some(port) = parse_port(word[if all { 2 } else { 1 }..]) else { return .None }
+    let (v4, v6) = if all { ("0.0.0.0", "::") } else { ("127.0.0.1", "::1") }
+    try {
+        [
+            Listen { addr: std.sys.SocketAddr.parse_ip(v4, port)? },
+            Listen { addr: std.sys.SocketAddr.parse_ip(v6, port)?, optional: true },
+        ]
+    }
+}
+
+priv fn is_host(host: str) -> bool {
+    if host.starts_with("[") && host.ends_with("]") {
+        let ip: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host[1..host.len() - 1], 1)
+        return ip is .Some(_)
+    }
+    let name: str = if host.starts_with("*.") { host[2..].clone() } else { host.clone() }
+    for label in name.split(".") {
+        if label.is_empty() { return false }
+        let bytes: [u8] = label
+        for c in bytes {
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_place(word: str, line: u64) -> Route fails { Refused } {
+    if word.contains("://") { fail Refused { text: "write the address without http://" } }
+    if word.contains("?") { fail Refused { text: "a route takes only a host and a path, without ?" } }
+    let bytes: [u8] = word
+    let cut = std.bytes.find_byte(bytes, 0, bytes.len(), '/')
+    let host: str = if word[..cut] == "*" { "" } else { word[..cut].lower() }
+    if !host.is_empty() && !is_host(host) { fail Refused { text: "\"$host\" is not a host name (the port goes on its own line, like :8080)" } }
+    if cut == bytes.len() { return Route { line, host, path: "" } }
+    let .Some(clean) = normalize_path(bytes[cut..bytes.len()]) else { fail Refused { text: "bad path in \"$word\"" } }
+    let path = clean.text
+    if path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    Route { line, host, path }
+}
+
+priv fn is_folder(word: str) -> bool {
+    word == "." || word == ".." || word.starts_with("/") || word.starts_with("./") || word.starts_with("../")
+}
+
+priv fn parse_peer(word: str) -> Peer needs { std.sys.Dns } fails { Refused } {
+    if word.starts_with("https://") { fail Refused { text: "https targets are not supported" } }
+    if word.starts_with("http://") { fail Refused { text: "write \"${word[7..]}\" without http://" } }
+    let pair = word.rsplit_once(":") ?? std.text.Pair { before: "localhost", after: word.clone() }
+    let host = if pair.before.is_empty() { "localhost" } else { pair.before.lower() }
+    let .Some(port) = parse_port(pair.after) else { fail Refused { text: "\"$word\" is not a port, a host:port or a ./folder" } }
+    let name = "$host:$port"
+    if host == "localhost" {
+        return Peer { name, addr: std.sys.SocketAddr.localhost(port), other: .Some(std.sys.SocketAddr.localhost_v6(port)) }
+    }
+    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(bare, port)
+    if literal is .Some(addr) { return Peer { name, addr } }
+    let found: Option<Vec<std.sys.SocketAddr>> = try { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(bare)?, port)? }
+    let .Some(addrs) = found else { fail Refused { text: "cannot find the host \"$host\"" } }
+    if addrs.is_empty() { fail Refused { text: "the host \"$host\" has no address" } }
+    Peer { name, addr: addrs[0], other: if addrs.len() > 1 { .Some(addrs[1]) } else { .None } }
+}
+
+pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.kind)
+}
+
+priv fn parse_line(mut conf: Config, words: Vec<str>, line: u64, base: str) needs { std.sys.Fs, std.sys.Dns } fails { Refused } {
+    if words.len() == 1 && parse_listen(words[0]) is .Some(found) {
+        for one in found {
+            let known = false
+            for old in conf.listens { if old.addr == one.addr { known = true } }
+            if !known { conf.listens.push(one) }
+        }
+        return
+    }
+    if words.len() == 1 && words[0] == "log" {
+        conf.log = true
+        return
+    }
+    if words[0] == "threads" && (words.len() < 2 || words[1] != "->") {
+        let given: Option<u64> = if words.len() == 2 { try std.num.parse_u64(words[1]) } else { .None }
+        let .Some(count) = given else { fail Refused { text: "threads needs a number from 1 to $MAX_THREADS" } }
+        if count == 0 || count > MAX_THREADS { fail Refused { text: "threads needs a number from 1 to $MAX_THREADS" } }
+        if conf.threads is .Some(_) { fail Refused { text: "threads is already set above" } }
+        conf.threads = .Some(count)
+        return
+    }
+    if words.len() < 3 || words[1] != "->" { fail Refused { text: "expected a port like :8080 or a route like app.localhost -> 3000" } }
+    let route = parse_place(words[0], line)?
+    for old in conf.routes {
+        if old.host == route.host && old.path == route.path { fail Refused { text: "the same route is already on line ${old.line}" } }
+    }
+    let end = words.len()
+    while end > 3 && (words[end - 1] == "strip" || words[end - 1] == "spa") {
+        end -= 1
+        if words[end] == "strip" { route.strip = true } else { route.spa = true }
+    }
+    for i in 2..end {
+        if !is_folder(words[i]) {
+            route.peers.push(parse_peer(words[i])?)
+            continue
+        }
+        if end > 3 { fail Refused { text: "a folder must be the only target" } }
+        let path = std.path.normalize(std.path.join(base, words[i]))
+        if !(kind_at(path) is .Some(.Dir)) { fail Refused { text: "there is no folder $path" } }
+        route.folder = .Some(path)
+    }
+    if route.strip && (route.folder is .Some(_) || route.path.is_empty()) { fail Refused { text: "strip is for a path that goes to a port, like localhost/api -> 3000 strip" } }
+    if route.spa && route.folder is .None { fail Refused { text: "spa is for a folder, like app.localhost -> ./dist spa" } }
+    if route.peers.len() > MAX_PEERS { fail Refused { text: "a route takes at most $MAX_PEERS targets" } }
+    conf.routes.push(route)
+}
+
+pub fn is_loopback(addr: std.sys.SocketAddr) -> bool {
+    let text = addr.text()
+    text.starts_with("127.") || text.starts_with("[::1]:")
+}
+
+priv fn reaches(listen: std.sys.SocketAddr, target: std.sys.SocketAddr) -> bool {
+    if listen == target { return true }
+    let text = listen.text()
+    listen.port() == target.port() && is_loopback(target) && listen.is_v4() == target.is_v4() && (text.starts_with("0.0.0.0:") || text.starts_with("[::]:"))
+}
+
+pub fn parse_config(text: str, file: str, base: str) -> Config needs { std.sys.Fs, std.sys.Dns } fails { Refused } {
+    let conf = Config {}
+    let line: u64 = 0
+    for raw in text.split("\n") {
+        line += 1
+        let words = words_of(raw)
+        if words.is_empty() { continue }
+        parse_line(mut conf, words, line, base) catch { Refused { text: why } => fail Refused { text: "$file:$line: $why" } }
+    }
+    if conf.listens.is_empty() { fail Refused { text: "$file: no port to listen on, add a line like :8080" } }
+    if conf.routes.is_empty() { fail Refused { text: "$file: no routes, add a line like app.localhost -> 3000" } }
+    for route in conf.routes {
+        for peer in route.peers {
+            for listen in conf.listens {
+                if reaches(listen.addr, peer.addr) || reaches(listen.addr, peer.other ?? peer.addr) { fail Refused { text: "$file:${route.line}: ${peer.name} is stent itself" } }
+            }
+        }
+    }
+    conf
+}
+
+pub fn read_config(file: str) -> str needs { std.sys.Fs } fails { Refused } {
+    std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => fail Refused { text: "there is no file $file" },
+        _ => fail Refused { text: "cannot read $file" },
+    }
+}
+
+pub fn load_config(text: str, file: str) -> Config needs { std.sys.Fs, std.sys.Dns } fails { Refused } {
+    let folder = std.path.parent(file) ?? ""
+    parse_config(text, file, if folder.is_empty() { "." } else { folder })?
+}
+
+priv fn host_rank(pattern: str, host: str) -> Option<u64> {
+    if pattern.is_empty() { return .Some(0) }
+    if pattern == host { return .Some(std.u32.MAX.to_u64()) }
+    if pattern.starts_with("*.") && host.len() >= pattern.len() && host.ends_with(pattern[1..]) { return .Some(pattern.len()) }
+    .None
+}
+
+priv fn covers(prefix: str, path: str) -> bool {
+    path.starts_with(prefix) && (path.len() == prefix.len() || path[prefix.len()..].starts_with("/"))
+}
+
+pub fn pick_route(conf: Config, host: str, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let top: (u64, u64) = (0, 0)
+    for i in 0..conf.routes.len() {
+        let route = conf.routes[i]
+        let .Some(rank) = host_rank(route.host, host) else { continue }
+        if !covers(route.path, path) { continue }
+        let size = route.path.len()
+        if best is .Some(_) && (rank < top.0 || rank == top.0 && size <= top.1) { continue }
+        best = .Some(i)
+        top = (rank, size)
+    }
+    best
+}

@@ -1,0 +1,368 @@
+namespace stent
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Run
+    Drain
+    Stop
+}
+
+priv struct Control {
+    generation: u64 = 1
+    epoch: u64 = 1
+    config: Config
+    listeners: Vec<Listener>
+    mode: Mode = .Run
+    seen: Vec<u64>
+    running: u64
+    failed: bool = false
+    down: Vec<str> = []
+    log: std.bytes.Bytes
+    notes: std.bytes.Bytes
+    lost: bool = false
+}
+
+priv struct Orders {
+    generation: u64
+    epoch: u64
+    config: Option<Config>
+    listeners: Vec<Listener>
+    mode: Mode
+}
+
+@repr(C)
+@derive(Copy)
+pub struct FileLimit {
+    soft: u64
+    hard: u64
+}
+
+pub extern service Limits {
+    fn get(what: i32, mut limit: FileLimit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn set(what: i32, limit: FileLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+priv const IPPROTO_IPV6: i32 = 41
+priv const IPV6_V6ONLY: i32 = if std.os.linux() { 26 } else { 27 }
+priv const EADDRINUSE: i32 = if std.os.linux() { 98 } else { 48 }
+priv const EADDRNOTAVAIL: i32 = if std.os.linux() { 99 } else { 49 }
+priv const EAFNOSUPPORT: i32 = if std.os.linux() { 97 } else { 47 }
+priv const RLIMIT_NOFILE: i32 = if std.os.linux() { 7 } else { 8 }
+priv const BACKLOG: i32 = 511
+priv const APPLY_POLL_MS: i64 = 5
+priv const STOP_POLL_NS: u64 = 20_000_000
+priv const CONFIG_POLL_NS: u64 = 500_000_000
+priv const RESERVED_FILES: u64 = 64
+priv const LEAST_CONNECTIONS: u64 = 16
+priv const MAX_LOG: u64 = 4_194_304
+priv const FLUSH_NS: u64 = 500_000_000
+
+priv fn say(control: view std.sync.Shared<std.sync.Mutex<Control>>, ready: view std.sync.Channel<bool>, text: str) {
+    std.sync.Shared.with_mutex(control) { mut c =>
+        if c.notes.len() < MAX_LOG { c.notes.push_str("stent: $text\n") }
+    }
+    let _ = ready.try_send(true)
+}
+
+priv fn print_lines(control: view std.sync.Shared<std.sync.Mutex<Control>>, ready: view std.sync.Channel<bool>) needs { std.sys.Stdio } {
+    let open = true
+    while open {
+        open = ready.recv() catch { std.sync.ChannelClosed {} => false }
+        let (log, notes) = std.sync.Shared.with_mutex(control) { mut c =>
+            if c.lost { c.notes.push_str("stent: a part of the log was lost, nothing was reading it\n") }
+            c.lost = false
+            (std.mem.take(mut c.log), std.mem.take(mut c.notes))
+        }
+        if !log.is_empty() { std.sys.Stdio.write_out(log) ?? () }
+        if !notes.is_empty() { std.sys.Stdio.write_err_bytes(notes) ?? () }
+    }
+}
+
+priv fn raise_file_limit() -> u64 needs { Limits } {
+    let limit = FileLimit { soft: 256, hard: 256 }
+    let known: Option<i32> = try Limits.get(RLIMIT_NOFILE, mut limit)
+    if known is .None { return 256 }
+    for most in [65_536u64, 10_240] {
+        let want = std.num.min(limit.hard, most)
+        if limit.soft >= want { break }
+        let raised: Option<i32> = try Limits.set(RLIMIT_NOFILE, FileLimit { soft: want, hard: limit.hard })
+        if raised is .Some(_) { return want }
+    }
+    std.num.min(limit.soft, 65_536)
+}
+
+priv fn listen_v6(addr: std.sys.SocketAddr) -> i32 needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.os.into_raw(move std.sys.Net.socket(.V6, .Stream)?)
+    errdefer close_socket(fd)
+    let on = std.os.SockOpt { value: 1 }
+    std.os.Libc.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, on, 4)?
+    std.os.Libc.setsockopt(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, on, 4)?
+    let sock = std.os.from_raw(fd)
+    let bound: Result<(), std.sys.IoError> = try std.sys.Net.bind(sock, addr)
+    let _ = std.os.into_raw(move sock)
+    bound?
+    std.os.Libc.listen(fd, BACKLOG)?
+    fd
+}
+
+priv fn listen_on(addr: std.sys.SocketAddr) -> i32 needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = if addr.is_v6() { listen_v6(addr)? } else {
+        std.os.into_raw(move std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: BACKLOG })?)
+    }
+    errdefer close_socket(fd)
+    let sock = std.os.from_raw(fd)
+    let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(sock, true)
+    let _ = std.os.into_raw(move sock)
+    set?
+    fd
+}
+
+priv fn code_of(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .Other(code) => code,
+        .Denied => std.os.EACCES,
+        _ => 0,
+    }
+}
+
+priv fn bind_all(conf: Config, old: Vec<Listener>) -> Vec<Listener> needs { std.sys.Net, std.os.Libc } fails { Refused } {
+    let bound: Vec<Listener> = []
+    let opened: Vec<i32> = []
+    for listen in conf.listens {
+        let known: Option<i32> = .None
+        for l in old {
+            if l.addr == listen.addr { known = .Some(l.fd) }
+        }
+        let code: i32 = 0
+        let fd: Option<i32> = known
+        if fd is .None {
+            fd = try { .Some(listen_on(listen.addr)?) } catch {
+                std.sys.IoError { kind, .. } => {
+                    code = code_of(kind)
+                    .None
+                },
+                std.os.Errno { code: number } => {
+                    code = number
+                    .None
+                },
+            }
+        }
+        if fd is .Some(ready) {
+            if known is .None { opened.push(ready) }
+            bound.push(Listener { addr: listen.addr, fd: ready })
+            continue
+        }
+        if listen.optional && (code == EADDRNOTAVAIL || code == EAFNOSUPPORT) { continue }
+        for other in opened { close_socket(other) }
+        let ours = false
+        for l in old { if l.addr.port() == listen.addr.port() { ours = true } }
+        let why = if code == EADDRINUSE { if ours { "stent already uses this port with another address, restart it" } else { "the port is busy" } } else if code == std.os.EACCES { "no permission, ports below 1024 may need administrator rights" } else { "error $code" }
+        fail Refused { text: "cannot listen on ${listen.addr.text()}: $why" }
+    }
+    bound
+}
+
+priv fn take_orders(control: view std.sync.Shared<std.sync.Mutex<Control>>, seen: u64) -> Orders {
+    std.sync.Shared.with_mutex(control) { mut c =>
+        Orders {
+            generation: c.generation,
+            epoch: c.epoch,
+            config: if c.generation != seen { .Some(c.config.clone()) } else { .None },
+            listeners: c.listeners.clone(),
+            mode: c.mode,
+        }
+    }
+}
+
+priv fn publish(control: view std.sync.Shared<std.sync.Mutex<Control>>, ready: view std.sync.Channel<bool>, mut w: Worker) {
+    if !w.log.is_empty() {
+        std.sync.Shared.with_mutex(control) { mut c =>
+            if c.log.len() < MAX_LOG { c.log.push_bytes(w.log) } else { c.lost = true }
+        }
+        w.log.clear()
+        let _ = ready.try_send(true)
+    }
+    for note in std.mem.take(mut w.notes) { say(control, ready, note) }
+    for change in std.mem.take(mut w.changes) {
+        let news = std.sync.Shared.with_mutex(control) { mut c =>
+            let others: Vec<str> = []
+            for name in c.down { if name != change.name { others.push(name.clone()) } }
+            let was_down = others.len() < c.down.len()
+            if !change.up { others.push(change.name.clone()) }
+            c.down = others
+            was_down == change.up
+        }
+        if news { say(control, ready, if change.up { "${change.name} answers again" } else { "${change.name} is not answering" }) }
+    }
+}
+
+priv fn work(control: view std.sync.Shared<std.sync.Mutex<Control>>, ready: view std.sync.Channel<bool>, id: u64, move poll: std.sys.Poller, connections: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let orders = take_orders(control, 0)
+    let w = Worker.new(move poll, connections)
+    let seen: u64 = 0
+    loop {
+        if orders.config is .Some(config) {
+            w.install(config)
+            w.listen(orders.listeners)
+            seen = orders.generation
+        }
+        if orders.mode is .Drain { w.drain() }
+        std.sync.Shared.with_mutex(control) { mut c => c.seen[id] = orders.epoch }
+        if orders.mode is .Stop || w.draining && w.is_empty() { break }
+        let woken = false
+        while !woken && !(w.draining && w.is_empty()) {
+            woken = w.turn()?
+            if w.changes.len() + w.notes.len() + w.log.len() > 0 { publish(control, ready, mut w) }
+        }
+        orders = take_orders(control, seen)
+    }
+    w.close()
+    publish(control, ready, mut w)
+}
+
+priv fn change(control: view std.sync.Shared<std.sync.Mutex<Control>>, wakers: view Vec<std.sys.Waker>, edit: (mut Control) -> ()) {
+    std.sync.Shared.with_mutex(control) { mut c =>
+        edit(mut c)
+        c.epoch += 1
+    }
+    for i in 0..wakers.len() { wakers[i].wake() }
+}
+
+priv fn wait_applied(control: view std.sync.Shared<std.sync.Mutex<Control>>) needs { std.tasks.Tasks } {
+    loop {
+        let behind = std.sync.Shared.with_mutex(control) { mut c =>
+            let left = false
+            for seen in c.seen { if seen < c.epoch { left = true } }
+            left
+        }
+        if !behind { return }
+        std.tasks.sleep(std.time.millis(APPLY_POLL_MS)) ?? ()
+    }
+}
+
+priv fn drain(control: view std.sync.Shared<std.sync.Mutex<Control>>, wakers: view Vec<std.sys.Waker>) needs { std.sys.Net, std.tasks.Tasks } {
+    change(control, wakers) { mut c => c.mode = .Drain }
+    wait_applied(control)
+    let left = std.sync.Shared.with_mutex(control) { mut c => std.mem.take(mut c.listeners) }
+    for l in left { close_socket(l.fd) }
+}
+
+priv fn announce(control: view std.sync.Shared<std.sync.Mutex<Control>>, ready: view std.sync.Channel<bool>, listeners: Vec<Listener>, routes: u64, file: str) {
+    let places = ""
+    for l in listeners {
+        if !places.is_empty() { places.push(", ") }
+        places.push(l.addr.text())
+    }
+    let noun = if routes == 1 { "route" } else { "routes" }
+    say(control, ready, "listening on $places, $routes $noun from $file")
+}
+
+priv fn reload(text: str, file: str, control: view std.sync.Shared<std.sync.Mutex<Control>>, ready: view std.sync.Channel<bool>, wakers: view Vec<std.sys.Waker>) needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let conf = load_config(text, file)?
+    let old = std.sync.Shared.with_mutex(control) { mut c => c.listeners.clone() }
+    let fresh = bind_all(conf, old)?
+    change(control, wakers) { mut c =>
+        c.config = conf.clone()
+        c.listeners = fresh.clone()
+        c.generation += 1
+        c.down = []
+    }
+    wait_applied(control)
+    for l in old {
+        let kept = false
+        for f in fresh { if f.fd == l.fd { kept = true } }
+        if !kept { close_socket(l.fd) }
+    }
+    announce(control, ready, fresh, conf.routes.len(), file)
+    if (conf.threads ?? 1) != wakers.len() { say(control, ready, "the number of threads changes only after a restart") }
+}
+
+pub fn serve(file: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, Limits } fails { Refused } {
+    let saved = saved_at(file)
+    let text = read_config(file)?
+    let conf = load_config(text, file)?
+    let count = conf.threads ?? 1
+    let files = raise_file_limit()
+    let reserved = RESERVED_FILES + 2 * count
+    if files < reserved + LEAST_CONNECTIONS * count { fail Refused { text: "only $files open files are allowed here, raise the limit with ulimit -n" } }
+    let connections = (files - reserved) / count
+    let listeners = bind_all(conf, [])?
+    std.sys.Process.ignore_sigpipe()
+    let watcher = std.sys.Signals.open([.Int, .Term, .Quit]) catch { std.sys.IoError { .. } => fail Refused { text: "cannot watch signals" } }
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let ready = std.sync.Channel.new<bool>(1)
+    defer ready.release()
+    let control = std.sync.Shared.new_mutex(Control { config: conf.clone(), listeners: listeners.clone(), seen: Vec.filled(count, 0), running: count, log: std.bytes.Bytes.new(), notes: std.bytes.Bytes.new() })
+    announce(control, ready, listeners, conf.routes.len(), file)
+    let failed = supervise(file, text, saved, control, ready, watcher, count, connections) catch { std.sys.IoError { .. } => true }
+    let left = std.sync.Shared.with_mutex(control) { mut c => c.listeners.clone() }
+    for l in left { close_socket(l.fd) }
+    std.sync.Shared.release_mutex(move control)
+    if failed { fail Refused { text: "a worker failed" } }
+}
+
+priv fn saved_at(file: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) catch { std.sys.IoError { .. } => return 0 }
+    st.modified.ns
+}
+
+priv fn supervise(file: str, first: str, saved: i64, control: view std.sync.Shared<std.sync.Mutex<Control>>, ready: view std.sync.Channel<bool>, watcher: view std.sys.SignalWatcher, count: u64, connections: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let known = first.clone()
+    let seen = saved
+    let pid = std.sys.Process.pid().to_u64()
+    let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+    defer wakers.drain_with { move w => w.release() }
+    let pollers = std.sync.Channel.new<std.sys.Poller>(0)
+    defer pollers.release()
+    for _ in 0..count {
+        let poll = std.sys.Poll.open()?
+        wakers.push_linear(move poll.waker(std.sys.WAKE_TOKEN)?)
+        let _ = pollers.send(move poll)
+    }
+    let printed = std.sync.WaitFlag.new()
+    scope {
+        let printer = fork {
+            print_lines(control, ready)
+            printed.notify_all()
+        }
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for id in 0..count {
+            tasks.push_linear(move fork {
+                let ok = try {
+                    work(control, ready, id, move pollers.recv()?, connections)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.sync.ChannelClosed {} => false,
+                }
+                std.sync.Shared.with_mutex(control) { mut c =>
+                    c.running -= 1
+                    c.seen[id] = std.u64.MAX
+                    if !ok { c.failed = true }
+                }
+                if !ok { std.sys.Process.kill(pid, std.os.SIGTERM) ?? () }
+            })
+        }
+        loop {
+            let (running, mode) = std.sync.Shared.with_mutex(control) { mut c => (c.running, c.mode) }
+            if running == 0 { break }
+            let signal = std.sys.Signals.wait(watcher, .Some(if mode is .Run { CONFIG_POLL_NS } else { STOP_POLL_NS })) catch { std.sys.IoError { .. } => .Some(.Term) }
+            if signal is .Some(.Int | .Term) { change(control, wakers) { mut c => c.mode = .Stop } }
+            else if signal is .Some(.Quit) && mode is .Run { drain(control, wakers) }
+            else if mode is .Run {
+                let when = saved_at(file)
+                let now = read_config(file) catch { Refused { .. } => continue }
+                if now == known && when == seen { continue }
+                known = now.clone()
+                seen = when
+                reload(now, file, control, ready, wakers) catch { Refused { text } => say(control, ready, "$text (the previous settings stay in use)") }
+            }
+        }
+        tasks.drain_with { move t => t.join_ok() }
+        std.sync.Channel.close(ready)
+        let failed = std.sync.Shared.with_mutex(control) { mut c => c.failed }
+        if !printed.wait_timeout(FLUSH_NS) { std.sys.Process.exit(if failed { 1 } else { 0 }) }
+        printer.join_ok()
+    }
+    std.sync.Shared.with_mutex(control) { mut c => c.failed }
+}

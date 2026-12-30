@@ -1,0 +1,189 @@
+namespace stent
+
+@derive(Copy)
+pub struct FilePart {
+    pub fd: i32
+    pub at: u64
+    pub left: u64
+}
+
+@derive(Copy)
+pub enum Served {
+    Reply(u16, Option<FilePart>)
+    Fault(u16)
+}
+
+priv const INLINE_FILE: u64 = 16_384
+
+pub fn begin_head(m: Moment, status: u16, mut tx: std.bytes.Bytes) {
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status.to_u64())
+    tx.push_byte(' ')
+    tx.push_str(http.reason(status))
+    tx.push_str("\r\n")
+    tx.push_bytes(m.date)
+}
+
+pub fn push_field(mut tx: std.bytes.Bytes, name: str, value: [u8]) {
+    tx.push_str(name)
+    tx.push_str(": ")
+    tx.push_bytes(value)
+    tx.push_str("\r\n")
+}
+
+pub fn push_length(mut tx: std.bytes.Bytes, length: u64) {
+    tx.push_str("Content-Length: ")
+    tx.push_u64(length)
+    tx.push_str("\r\n")
+}
+
+pub fn end_head(keep: bool, mut tx: std.bytes.Bytes) {
+    tx.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+}
+
+pub fn closes_connection(status: u16) -> bool {
+    match status {
+        400 | 408 | 413 | 414 | 431 | 500 | 501 => true,
+        _ => false,
+    }
+}
+
+pub fn write_error(r: Request, m: Moment, keep: bool, status: u16, note: str, mut tx: std.bytes.Bytes) {
+    let body = "$status ${http.reason(status)}\n$note\n"
+    begin_head(m, status, mut tx)
+    tx.push_str("Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n")
+    push_length(mut tx, body.len())
+    if status == 405 { tx.push_str("Allow: GET, HEAD\r\n") }
+    end_head(keep, mut tx)
+    if !(r.head.method is .Head) { tx.push_str(body) }
+}
+
+priv fn is_hidden(path: str) -> bool {
+    for segment in path.split("/") {
+        if segment.starts_with(".") && segment != ".well-known" { return true }
+    }
+    false
+}
+
+priv fn fault_of(err: std.sys.IoError) -> u16 {
+    match err.kind {
+        .NotFound | .NotDir => 404,
+        .Denied => 403,
+        .Other(code) if code == std.os.ENAMETOOLONG => 404,
+        _ => 500,
+    }
+}
+
+priv fn content_type(path: str) -> str {
+    let kind = std.mime.from_path(path) ?? "application/octet-stream"
+    if kind.starts_with("text/") { "$kind; charset=utf-8" } else { kind.clone() }
+}
+
+pub fn close_file(fd: i32) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move std.os.from_raw(fd))
+}
+
+priv fn write_redirect(r: Request, m: Moment, keep: bool, mut tx: std.bytes.Bytes) {
+    let place = std.bytes.Bytes.new()
+    push_escaped_path(mut place, r.path)
+    place.push_byte('/')
+    place.push_bytes(r.query())
+    begin_head(m, 301, mut tx)
+    push_field(mut tx, "Location", place)
+    push_length(mut tx, 0)
+    end_head(keep, mut tx)
+}
+
+priv fn is_fresh_range(r: Request, modified: str, etag: str) -> bool {
+    let .Some(guard) = r.header("if-range") else { return true }
+    guard == modified || http.if_range_matches(guard, .None, .Some(etag.clone()))
+}
+
+priv fn wants_page(r: Request) -> bool {
+    let name = std.path.file_name(r.path) ?? ""
+    !name.contains(".") || (r.header("accept") ?? "").contains("text/html")
+}
+
+pub fn serve_folder(base: str, route: Route, r: Request, m: Moment, keep: bool, mut tx: std.bytes.Bytes) -> Served needs { std.sys.Fs } {
+    let rest: str = r.path[route.path.len()..].clone()
+    if r.opaque || is_hidden(rest) { return .Fault(404) }
+    if !(r.head.method is .Get | .Head) { return .Fault(405) }
+    let path = if rest.ends_with("/") { "$base${rest}index.html" } else { "$base$rest" }
+    let reply = serve_path(path, rest, r, m, keep, mut tx)
+    if route.spa && reply is .Fault(404) && wants_page(r) { serve_path("$base/index.html", "/", r, m, keep, mut tx) } else { reply }
+}
+
+priv fn serve_path(path: str, rest: str, r: Request, m: Moment, keep: bool, mut tx: std.bytes.Bytes) -> Served needs { std.sys.Fs } {
+    let fd = std.os.into_raw(move std.sys.Fs.open(path, .ReadNonBlock) catch { err => return .Fault(fault_of(err)) })
+    let file = std.os.from_raw(fd)
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(file)
+    let _ = std.os.into_raw(move file)
+    let reply: Served = if stat is .Some(st) { answer_file(fd, st, path, rest, r, m, keep, mut tx) } else { .Fault(500) }
+    if !(reply is .Reply(_, .Some(_))) { close_file(fd) }
+    reply
+}
+
+priv fn answer_file(fd: i32, st: std.sys.Stat, path: str, rest: str, r: Request, m: Moment, keep: bool, mut tx: std.bytes.Bytes) -> Served needs { std.sys.Fs } {
+    if st.kind is .Dir && !rest.ends_with("/") {
+        write_redirect(r, m, keep, mut tx)
+        return .Reply(301, .None)
+    }
+    if !(st.kind is .File) { return .Fault(404) }
+    let etag = "\""
+    etag.push_hex_u64(st.modified.ns.to_u64(), 0)
+    etag.push("-")
+    etag.push_hex_u64(st.len, 0)
+    etag.push("\"")
+    let modified = http.format_date(st.modified)
+    let wire = http.WireRequest { head: r.head, body: std.bytes.Span { off: 0, len: 0 } }
+    match http.check_conditions(wire, r.raw, .Some(st.modified), .Some(etag.clone())) {
+        .Proceed => (),
+        .PreconditionFailed => return .Fault(412),
+        .NotModified => {
+            begin_head(m, 304, mut tx)
+            push_field(mut tx, "Last-Modified", modified)
+            push_field(mut tx, "ETag", etag)
+            end_head(keep, mut tx)
+            return .Reply(304, .None)
+        },
+    }
+    let status: u16 = 200
+    let from: u64 = 0
+    let until = st.len
+    if r.head.method is .Get && r.header("range") is .Some(range) && st.len > 0 && is_fresh_range(r, modified, etag) {
+        match http.parse_byte_range(range, st.len) {
+            .Satisfied(part) => {
+                from = part.start
+                until = part.end
+                status = 206
+            },
+            .Unsatisfiable => {
+                begin_head(m, 416, mut tx)
+                push_length(mut tx, 0)
+                push_field(mut tx, "Content-Range", "bytes */${st.len}")
+                end_head(keep, mut tx)
+                return .Reply(416, .None)
+            },
+            .None | .Ignore => (),
+        }
+    }
+    begin_head(m, status, mut tx)
+    push_field(mut tx, "Content-Type", content_type(path))
+    push_length(mut tx, until - from)
+    push_field(mut tx, "Last-Modified", modified)
+    push_field(mut tx, "ETag", etag)
+    if status == 206 { push_field(mut tx, "Content-Range", "bytes $from-${until - 1}/${st.len}") } else { tx.push_str("Accept-Ranges: bytes\r\n") }
+    end_head(keep, mut tx)
+    if r.head.method is .Head || from == until { return .Reply(status, .None) }
+    let part = FilePart { fd, at: from, left: until - from }
+    if part.left > INLINE_FILE { return .Reply(status, .Some(part)) }
+    let small = std.os.from_raw(fd)
+    while part.left > 0 {
+        let got = std.sys.Fs.read_at(small, part.at, part.left, mut tx) ?? 0
+        if got == 0 { break }
+        part.at += got
+        part.left -= got
+    }
+    let _ = std.os.into_raw(move small)
+    .Reply(status, if part.left == 0 { .None } else { .Some(part) })
+}

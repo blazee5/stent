@@ -1,0 +1,147 @@
+namespace stent
+
+priv fn site() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/www/docs")?
+    std.sys.Fs.make_dir_all("/www/bare")?
+    std.sys.Fs.make_dir_all("/www/.git")?
+    std.sys.Fs.make_dir_all("/www/.well-known")?
+    std.sys.write_text("/www/index.html", "home")?
+    std.sys.write_text("/www/a.txt", "0123456789")?
+    std.sys.write_text("/www/a b.txt", "space")?
+    std.sys.write_text("/www/docs/index.html", "docs")?
+    std.sys.write_text("/www/.env", "secret")?
+    std.sys.write_text("/www/.git/config", "secret")?
+    std.sys.write_text("/www/.well-known/x.txt", "known")?
+    std.sys.write_text("/secret.txt", "secret")?
+}
+
+priv fn answer_to(prefix: str, text: str) -> str needs { std.sys.Fs } fails { http.Rejected, std.NotFound } {
+    answer_of(Route { line: 1, host: "", path: prefix.clone() }, text)?
+}
+
+priv fn answer_of(route: Route, text: str) -> str needs { std.sys.Fs } fails { http.Rejected, std.NotFound } {
+    let r = received(text, "10.0.0.1", false)?
+    let tx = std.bytes.Bytes.new()
+    match serve_folder("/www", route, r, Moment {}, true, mut tx) {
+        .Reply(_, _) => std.text.from_utf8_lossy(tx),
+        .Fault(status) => "fault $status",
+    }
+}
+
+priv fn brief(prefix: str, target: str) -> str needs { std.sys.Fs } fails { http.Rejected, std.NotFound } {
+    let reply = answer_to(prefix, "GET $target HTTP/1.1|Host: h||")?
+    let halves = reply.split("\r\n\r\n")
+    if halves.len() < 2 { return reply }
+    let place = ""
+    for line in halves[0].split("\r\n") { if line.starts_with("Location: ") { place = " ${line[10..]}" } }
+    "${reply.split(" ")[1]}$place ${halves[1]}"
+}
+
+test "files, folders and their first pages" {
+    provide { std.sys.MemFs } {
+        site()?
+        for (target, want) in [
+            ("/", "200 home"),
+            ("/a.txt", "200 0123456789"),
+            ("/a%20b.txt", "200 space"),
+            ("/docs/", "200 docs"),
+            ("/docs", "301 /docs/ "),
+            ("/docs?x=1", "301 /docs/?x=1 "),
+            ("//docs", "301 /docs/ "),
+            ("/bare/", "fault 404"),
+            ("/none", "fault 404"),
+            ("/a.txt/", "fault 404"),
+            ("/.well-known/x.txt", "200 known"),
+        ] {
+            std.test.assert_eq(target, brief("", target)?, want)
+        }
+    }
+}
+
+test "the matched prefix is not part of the file name" {
+    provide { std.sys.MemFs } {
+        site()?
+        std.test.assert_eq("file", brief("/files", "/files/a.txt")?, "200 0123456789")
+        std.test.assert_eq("folder", brief("/files", "/files")?, "301 /files/ ")
+        std.test.assert_eq("page", brief("/files", "/files/")?, "200 home")
+    }
+}
+
+test "secrets and the parent folder stay closed" {
+    provide { std.sys.MemFs } {
+        site()?
+        for target in ["/.env", "/.git/config", "/%2eenv", "/docs/../.env", "/x/..%2f.env"] {
+            std.test.assert_eq(target, brief("", target)?, "fault 404")
+        }
+        for target in ["/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt"] {
+            let got: Option<str> = try brief("", target)
+            std.test.assert_eq(target, got ?? "refused", "refused")
+        }
+    }
+}
+
+test "an application with its own pages gets its first page for every address" {
+    provide { std.sys.MemFs } {
+        site()?
+        let route = Route { line: 1, host: "", path: "/app", spa: true }
+        for (target, accept, want) in [
+            ("/app/", "*/*", "200 home"),
+            ("/app/users/7", "*/*", "200 home"),
+            ("/app/john.doe", "text/html,*/*", "200 home"),
+            ("/app/bare/", "*/*", "200 home"),
+            ("/app/a.txt", "text/html", "200 0123456789"),
+            ("/app/docs/", "text/html", "200 docs"),
+            ("/app/missing.js", "*/*", "fault 404"),
+            ("/app/.env", "text/html", "fault 404"),
+        ] {
+            let reply = answer_of(route, "GET $target HTTP/1.1|Host: h|Accept: $accept||")?
+            let halves = reply.split("\r\n\r\n")
+            std.test.assert_eq(target, if halves.len() < 2 { reply } else { "${reply.split(" ")[1]} ${halves[1]}" }, want)
+        }
+    }
+}
+
+test "only reading is allowed" {
+    provide { std.sys.MemFs } {
+        site()?
+        assert answer_to("", "POST /a.txt HTTP/1.1|Host: h|Content-Length: 0||")? == "fault 405"
+        let head = answer_to("", "HEAD /a.txt HTTP/1.1|Host: h||")?
+        assert head.contains("Content-Length: 10\r\n") && head.ends_with("\r\n\r\n")
+    }
+}
+
+test "text is marked as UTF-8 and unknown files are plain data" {
+    provide { std.sys.MemFs } {
+        site()?
+        std.sys.write_text("/www/x.zzz", "?")?
+        assert answer_to("", "GET /a.txt HTTP/1.1|Host: h||")?.contains("Content-Type: text/plain; charset=utf-8\r\n")
+        assert answer_to("", "GET /x.zzz HTTP/1.1|Host: h||")?.contains("Content-Type: application/octet-stream\r\n")
+    }
+}
+
+test "conditions and ranges" {
+    provide { std.sys.MemFs } {
+        site()?
+        let whole = answer_to("", "GET /a.txt HTTP/1.1|Host: h||")?
+        let etag = whole.split("ETag: ")[1].split("\r\n")[0].clone()
+        assert answer_to("", "GET /a.txt HTTP/1.1|Host: h|If-None-Match: $etag||")?.starts_with("HTTP/1.1 304 ")
+        assert answer_to("", "GET /a.txt HTTP/1.1|Host: h|If-Match: \"x\"||")? == "fault 412"
+        let part = answer_to("", "GET /a.txt HTTP/1.1|Host: h|Range: bytes=2-4||")?
+        assert part.starts_with("HTTP/1.1 206 ") && part.contains("Content-Range: bytes 2-4/10\r\n") && part.ends_with("\r\n\r\n234")
+        let bare = answer_to("", "HEAD /a.txt HTTP/1.1|Host: h|Range: bytes=2-4||")?
+        assert bare.starts_with("HTTP/1.1 200 ") && bare.contains("Content-Length: 10\r\n")
+        let beyond = answer_to("", "GET /a.txt HTTP/1.1|Host: h|Range: bytes=50-||")?
+        assert beyond.starts_with("HTTP/1.1 416 ") && beyond.contains("Content-Range: bytes */10\r\n")
+        let stale = answer_to("", "GET /a.txt HTTP/1.1|Host: h|Range: bytes=2-4|If-Range: \"old\"||")?
+        assert stale.starts_with("HTTP/1.1 200 ")
+    }
+}
+
+test "an error names itself in plain text" {
+    let r = received("GET /x HTTP/1.1|Host: h||", "10.0.0.1", false)?
+    let tx = std.bytes.Bytes.new()
+    write_error(r, Moment {}, true, 404, "stent has no route for h/<b>", mut tx)
+    let text = std.text.from_utf8_lossy(tx)
+    assert text.contains("Content-Type: text/plain; charset=utf-8\r\n") && text.contains("nosniff")
+    assert text.ends_with("\r\n\r\n404 Not Found\nstent has no route for h/<b>\n")
+}
